@@ -159,10 +159,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkeyMenuItem: NSMenuItem!
     private var modelMenuItem: NSMenuItem!
     private var micMenuItem: NSMenuItem!
+    private var transcribeAudioMenuItem: NSMenuItem!
     private var settingsModel: SettingsModel!
     private var settingsController: SettingsPanelController!
     private var onboardingController: OnboardingWindowController?
     private var modelReadiness: ModelReadiness = .loading
+    private var audioFileTranscriptionController: AudioFileTranscriptionController!
+    private var audioFilePanelController: AudioFileTranscriptionPanelController!
 
     // Safety nets: a paste can fail (secure input quirks, slow app) and a
     // transcription can error — neither should ever lose the user's words.
@@ -322,16 +325,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshStatusUI()
         }
         if reply == .terminateNow {
+            audioFileTranscriptionController?.cancel()
             DictationDiagnosticStore.shared.flush()
             PersonalVoiceStore.shared.flush()
         }
         return reply
     }
 
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        guard modelLoaded,
+              let url = AudioFileTranscriber.firstSupportedAudioURL(in: urls) else {
+            return
+        }
+        audioFilePanelController?.showAndTranscribe(url: url)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Attempt timing recovery first. Retained-audio expiry starts even if recovery fails.
         DiagLog.startSession { DictationDiagnosticStore.shared.startMaintenance() }
         buildSettings()
+        buildAudioFileTranscription()
         buildStatusItem()
         if NSClassFromString("XCTestCase") == nil {
             let hasMicrophonePermission = OnboardingModel.currentMicrophoneStatus() == .authorized
@@ -363,7 +376,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Settings.cleanupEnabled || Settings.commandModeEnabled {
             probeOllama()
         }
-        Task { await transcriber.setVocabulary(Settings.effectiveVocabulary) }
+        Task {
+            await transcriber.setVocabulary(Settings.effectiveVocabulary)
+            await transcriber.setLanguage(Settings.speechLanguage)
+        }
         // Called on the audio thread; overlay.push hops to main internally.
         let overlay = self.overlay
         recorder.onLevel = { level in overlay.push(level: level) }
@@ -430,6 +446,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 refreshDecoderVocabulary: { [weak self] terms in
                     guard let transcriber = self?.transcriber else { return }
                     Task { await transcriber.setVocabulary(terms) }
+                },
+                applySpeechLanguage: { [weak self] language in
+                    guard let transcriber = self?.transcriber else { return }
+                    Task { await transcriber.setLanguage(language) }
                 }
             ),
             loginItem: .init(
@@ -443,6 +463,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsModel = SettingsModel(settingsApplication: application)
         settingsController = SettingsPanelController(model: settingsModel)
+    }
+
+    private func buildAudioFileTranscription() {
+        let controller = AudioFileTranscriptionController(
+            transcribeFile: { [weak self] path in
+                guard let self else { throw CancellationError() }
+                let lifetime = TranscriptionLifetime()
+                return try await withTaskCancellationHandler {
+                    try await Task {
+                        try await self.transcriber.transcribe(file: path, lifetime: lifetime)
+                    }.value
+                } onCancel: {
+                    lifetime.invalidate()
+                }
+            },
+            cleanup: { [weak self] text, model, profile in
+                guard let self else {
+                    return TranscriptCleanupResult(text: text, succeeded: false)
+                }
+                let result = try await self.textModelPolicy.cleanup(
+                    text,
+                    model: model,
+                    profile: profile
+                )
+                self.mirrorOllamaReachability()
+                return result
+            }
+        )
+        audioFileTranscriptionController = controller
+        audioFilePanelController = AudioFileTranscriptionPanelController(controller: controller)
     }
 
     /// Sleep or a fast-user-switch mid-hold means the key release will never
@@ -755,23 +805,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        let trace = recordingIsCommand ? nil : DictationTrace(start: hotkey.callbackUptimeNs)
+        let trace = DictationTrace(start: hotkey.callbackUptimeNs)
         activeDictationTrace = trace
-        trace?.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
+        trace.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
             .keepMicWarm: Settings.keepMicWarm ? 1 : 0
         ], model: Settings.whisperModel)
-        if Settings.cleanupEnabled && !recordingIsCommand {
+        if Settings.cleanupEnabled {
             let model = Settings.ollamaModel
+            let profile = AppStyleProfile.current()
             Task {
                 await DictationTrace.$current.withValue(trace) {
-                    await textModelPolicy.prewarm(model: model)
+                    await textModelPolicy.prewarm(model: model, profile: profile)
                 }
             }
         }
+        guard checkMicrophoneAuthorization(trace: trace) else { return }
+        isRecording = true
+        recordingGeneration += 1
+        let generation = recordingGeneration
+        let recordingID = UUID()
+        beginDictationSession(recordingID: recordingID)
+        // Enqueue hardware startup before doing menu/HUD work on the main
+        // thread. A warm microphone can now begin delivering immediately
+        // while the visual state is updated in parallel. The "speak now"
+        // cue fires on the first sustained audio, not on engine start, and
+        // only for THIS recording's generation.
+        enqueueRecorderStart(
+            recordingID: recordingID,
+            generation: generation,
+            dictationGeneration: activeDictationGeneration,
+            trace: trace,
+            retainNativeAudio: AppIdentity.current.isLocal && Settings.savePersonalVoice
+        )
+        activateRecordingUI(generation: generation)
+    }
+
+    private func checkMicrophoneAuthorization(trace: DictationTrace?) -> Bool {
         // A denied mic yields an engine that happily records silence —
         // every dictation would "succeed" with nothing to show. Fail loudly.
         let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
-        if micAuth == .denied || micAuth == .restricted {
+        guard micAuth != .denied, micAuth != .restricted else {
             trace?.record(.captureFailed)
             activeDictationTrace = nil
             // This early-out was silent in the logs once — presses that
@@ -783,24 +856,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 details: "Enable Flo in System Settings > Privacy & Security > Microphone."
             ))
             scheduleFailureRecovery()
-            return
+            return false
         }
-        isRecording = true
-        recordingGeneration += 1
-        let generation = recordingGeneration
-        let recordingID = UUID()
-        if recordingIsCommand {
-            cancelActiveDictationSession()
-        } else {
-            beginDictationSession(recordingID: recordingID)
-        }
-        // Enqueue hardware startup before doing menu/HUD work on the main
-        // thread. A warm microphone can now begin delivering immediately
-        // while the visual state is updated in parallel. The "speak now"
-        // cue fires on the first sustained audio, not on engine start, and
-        // only for THIS recording's generation.
-        let dictationGeneration = activeDictationGeneration
-        recorder.start(recordingID: recordingID, trace: trace, retainNativeAudio: AppIdentity.current.isLocal && Settings.savePersonalVoice && !recordingIsCommand, onCaptureLive: { [weak self] in
+        return true
+    }
+
+    private func enqueueRecorderStart(
+        recordingID: UUID,
+        generation: Int,
+        dictationGeneration: Int?,
+        trace: DictationTrace?,
+        retainNativeAudio: Bool
+    ) {
+        recorder.start(recordingID: recordingID, trace: trace, retainNativeAudio: retainNativeAudio, onCaptureLive: { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.isRecording, generation == self.recordingGeneration,
                       self.recorder.isCaptureActive(recordingID: recordingID) else { return }
@@ -827,6 +895,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // audio buffer — not by engine start, which can precede flowing
             // audio by over a second on Bluetooth mics.
         }
+    }
+
+    private func activateRecordingUI(generation: Int) {
         state = .recording
         overlay.show()
         cancelKey.activate()
@@ -914,7 +985,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeDictationGeneration = generation
         hudDictationGeneration = (dictation: generation, hud: recordingGeneration)
         let cadence = context.incrementalCadence
-        scheduleIncrementalTick(generation: generation, recordingID: recordingID, cadence: cadence, after: cadence.firstSnapshotSeconds)
+        if cadence.hasRecordingSnapshots {
+            scheduleIncrementalTick(generation: generation, recordingID: recordingID, cadence: cadence, after: cadence.firstSnapshotSeconds)
+        }
     }
 
     private func scheduleIncrementalTick(generation: Int, recordingID: UUID, cadence: IncrementalCadence, after delay: TimeInterval) {
@@ -961,20 +1034,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             reportCommandTargetFailure()
             return
         }
+        guard checkMicrophoneAuthorization(trace: nil) else { return }
+
+        // Enqueue audio capture on controlQueue FIRST so CoreAudio hardware
+        // spin-up overlaps with synchronous AX selection/target IPC on MainActor.
+        recordingGeneration += 1
+        let generation = recordingGeneration
+        let recordingID = UUID()
+        enqueueRecorderStart(
+            recordingID: recordingID,
+            generation: generation,
+            dictationGeneration: nil,
+            trace: nil,
+            retainNativeAudio: false
+        )
+
         TextInjector.prepareSelectionAccess()
         guard case .success(let target) = TextInjector.captureCommandTarget() else {
+            // Invalidate this generation so any callbacks from the enqueued
+            // start become no-ops, then stop capture serially on controlQueue.
+            recordingGeneration += 1
+            recorder.stop { _ in }
             reportCommandTargetFailure()
             return
         }
+
+        activeDictationTrace = nil
         recordingCommandTarget = target
+        recordingIsCommand = true
+        isRecording = true
+        cancelActiveDictationSession()
         let model = Settings.ollamaCommandModel
         Task { await textModelPolicy.prewarm(model: model) }
-        recordingIsCommand = true
-        hotkeyPressed()
-        if !isRecording {
-            recordingIsCommand = false
-            recordingCommandTarget = nil
-        }
+        activateRecordingUI(generation: generation)
     }
 
     private func reportCommandTargetFailure() {
@@ -1363,6 +1455,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             action: #selector(openDictationHistory),
             toolTip: "Daily Markdown log of every dictation, stored on this Mac"
         )
+        transcribeAudioMenuItem = addMenuItem(
+            to: menu,
+            title: "Transcribe Audio File…",
+            action: #selector(transcribeAudioFile),
+            toolTip: "Transcribe a local audio file on this Mac"
+        )
+        transcribeAudioMenuItem.isEnabled = modelLoaded
         menu.addItem(.separator())
 
         // Quick actions: the settings people flip most often, applied through
@@ -1446,11 +1545,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func drawStatusIcon() {
         guard let statusIconPose else { return }
-        statusItem.button?.image = WaveIcon.image(
+        let image = WaveIcon.image(
             statusIconPose,
             frame: statusIconFrame,
             accessibilityDescription: AppIdentity.current.name
         )
+        if statusItem.button?.image !== image {
+            statusItem.button?.image = image
+        }
     }
 
     private func refreshStatusUI() {
@@ -1509,6 +1611,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastErrorMenuItem?.toolTip = nil
             lastErrorMenuItem?.isHidden = true
         }
+        transcribeAudioMenuItem?.isEnabled = modelLoaded
+        transcribeAudioMenuItem?.toolTip = modelLoaded
+            ? "Transcribe a local audio file on this Mac"
+            : "Available once the speech model finishes loading"
     }
 
     // MARK: - Menu actions
@@ -1668,6 +1774,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = try? PrivateStorage.openPrivateFolder(DictationHistory.folder)
     }
 
+    @objc private func transcribeAudioFile() {
+        guard modelLoaded else { return }
+        audioFilePanelController.chooseAndTranscribeFile()
+    }
+
     @objc private func openAccessibilitySettings() {
         OnboardingModel.openSystemAccessibilitySettings()
     }
@@ -1824,4 +1935,17 @@ extension AppDelegate: NSMenuDelegate {
         }
     }
 
+}
+
+extension AppDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === transcribeAudioMenuItem {
+            return modelLoaded
+        }
+        if menuItem === statusMenuItem {
+            if case .failed = state { return true }
+            return false
+        }
+        return true
+    }
 }

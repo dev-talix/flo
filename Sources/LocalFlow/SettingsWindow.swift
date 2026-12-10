@@ -35,6 +35,7 @@ final class SettingsModel: ObservableObject {
     @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
     @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
     @Published var whisperModel: String = Settings.defaultWhisperModel { didSet { forward(oldValue != whisperModel, .whisperModel(whisperModel)) } }
+    @Published var speechLanguage: TranscriptionLanguage = .english { didSet { forward(oldValue != speechLanguage, .speechLanguage(speechLanguage)) } }
     @Published var micUID: String? = nil { didSet { forward(oldValue != micUID, .microphone(micUID)) } }
     @Published var cleanupEnabled = false { didSet { forward(oldValue != cleanupEnabled, .cleanupEnabled(cleanupEnabled)) } }
     @Published var literalFormatting = false { didSet { forward(oldValue != literalFormatting, .literalFormatting(literalFormatting)) } }
@@ -156,6 +157,7 @@ final class SettingsModel: ObservableObject {
         let v = settingsApplication.values
         hotkey = v.hotkey
         whisperModel = v.whisperModel
+        speechLanguage = v.speechLanguage
         micUID = v.microphoneUID
         automaticUpdates = v.automaticUpdates
         startAtLogin = v.startAtLogin
@@ -193,7 +195,7 @@ final class SettingsModel: ObservableObject {
         // Feed the model pickers whatever is installed right now; models
         // pulled while the window was closed appear on the next open.
         Task { [weak self] in
-            let models = await LocalTextModelPolicy.shared.installedOllamaModels()
+            let models = await LocalTextModelPolicy.shared.installedOllamaModels(forceRefresh: true)
             self?.availableOllamaModels = models
         }
     }
@@ -548,7 +550,7 @@ struct SettingsView: View {
 
     private var dictationPane: some View {
         Form {
-            Section("Transcription") {
+            Section {
                 Picker("Speech model", selection: $model.whisperModel) {
                     ForEach(TranscriptionModel.groups, id: \.self) { group in
                         Section(group) {
@@ -556,6 +558,15 @@ struct SettingsView: View {
                                 Text(entry.label).tag(entry.id)
                             }
                         }
+                    }
+                }
+
+                Picker("Language", selection: $model.speechLanguage) {
+                    Text(TranscriptionLanguage.english.label).tag(TranscriptionLanguage.english)
+                    Text(TranscriptionLanguage.auto.label).tag(TranscriptionLanguage.auto)
+                    Divider()
+                    ForEach(TranscriptionLanguage.allCases.filter { $0 != .english && $0 != .auto }) { language in
+                        Text(language.label).tag(language)
                     }
                 }
 
@@ -569,6 +580,10 @@ struct SettingsView: View {
                             .tag(Optional(uid))
                     }
                 }
+            } header: {
+                Text("Transcription")
+            } footer: {
+                captionFooter("Defaults to English for Whisper models. Choose Auto-detect or a specific language when using multilingual Whisper models (Large v3 or Large v3 Turbo); English-only models always transcribe English. Parakeet TDT 0.6B v3 auto-detects across 25 European languages automatically.")
             }
 
             Section {
@@ -998,6 +1013,126 @@ struct ThemeTile: View {
     }
 }
 
+/// Shared 30 Hz display clock for all Settings theme gallery tiles. Runs one
+/// timer whenever at least one registered preview is in a visible window,
+/// invalidates it when empty or occluded, and skips scrolled-offscreen tiles.
+@MainActor
+final class ThemeGalleryClock {
+    private struct WeakView {
+        weak var view: PreviewHudView?
+    }
+
+    static let shared = ThemeGalleryClock()
+    nonisolated static let frameInterval: TimeInterval = 1.0 / 30.0
+
+    let interval: TimeInterval
+    private let isWindowVisible: @MainActor (NSWindow) -> Bool
+    private var views: [ObjectIdentifier: WeakView] = [:]
+    private var timer: Timer?
+
+    init(
+        interval: TimeInterval = ThemeGalleryClock.frameInterval,
+        isWindowVisible: @escaping @MainActor (NSWindow) -> Bool = {
+            $0.isVisible && $0.occlusionState.contains(.visible)
+        }
+    ) {
+        self.interval = interval
+        self.isWindowVisible = isWindowVisible
+    }
+
+    var isRunning: Bool { timer != nil }
+    var activeViewCount: Int {
+        views.values.reduce(0) { $0 + ($1.view != nil ? 1 : 0) }
+    }
+
+    func register(_ view: PreviewHudView) {
+        views[ObjectIdentifier(view)] = WeakView(view: view)
+        updateTimerState()
+    }
+
+    func unregister(_ view: PreviewHudView) {
+        views.removeValue(forKey: ObjectIdentifier(view))
+        updateTimerState()
+    }
+
+    func tick() {
+        var anyLive = false
+        var anyEligible = false
+        var staleKeys: [ObjectIdentifier] = []
+        for (id, box) in views {
+            guard let view = box.view else {
+                staleKeys.append(id)
+                continue
+            }
+            anyLive = true
+            if let window = view.window {
+                guard isWindowVisible(window) else { continue }
+            }
+            anyEligible = true
+            guard !view.isHiddenOrHasHiddenAncestor,
+                  !view.visibleRect.isEmpty,
+                  !view.visibleRect.intersection(view.bounds).isEmpty else {
+                continue
+            }
+            view.advanceFrame(dt: interval)
+        }
+        for id in staleKeys {
+            views.removeValue(forKey: id)
+        }
+        if !anyLive || !anyEligible {
+            stopTimer()
+        }
+    }
+
+    private func hasEligibleViews() -> Bool {
+        var staleKeys: [ObjectIdentifier] = []
+        var eligible = false
+        for (id, box) in views {
+            guard let view = box.view else {
+                staleKeys.append(id)
+                continue
+            }
+            if let window = view.window {
+                if isWindowVisible(window) { eligible = true }
+            } else {
+                eligible = true
+            }
+        }
+        for id in staleKeys {
+            views.removeValue(forKey: id)
+        }
+        return eligible
+    }
+
+    private func updateTimerState() {
+        if hasEligibleViews() {
+            startTimerIfNeeded()
+        } else {
+            stopTimer()
+        }
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.tick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 /// Hosts one theme renderer, self-driven by synthesized speech.
 struct ThemePreview: NSViewRepresentable {
     let theme: HudTheme
@@ -1017,13 +1152,18 @@ final class PreviewHudView: NSView {
     override var isFlipped: Bool { true }
 
     private let renderer: HudRenderer
-    private var time: CGFloat = 0
-    private var timer: Timer?
+    private let clock: ThemeGalleryClock
+    private(set) var time: CGFloat = 0
+    private var spectrumBuffer = [CGFloat](repeating: 0, count: 12)
     private var visibilityObservers: [NSObjectProtocol] = []
 
-    init(theme: HudTheme) {
+    init(theme: HudTheme, clock: ThemeGalleryClock? = nil) {
         renderer = theme.makeRenderer()
+        self.clock = clock ?? .shared
         super.init(frame: .zero)
+        // Clip to own bounds so visibleRect becomes empty when scrolled
+        // outside the Settings scroll view on macOS 14+.
+        clipsToBounds = true
     }
 
     @available(*, unavailable)
@@ -1034,7 +1174,7 @@ final class PreviewHudView: NSView {
     }
 
     /// The settings window outlives a close now, so "am I in a window" is no
-    /// longer the right animation trigger: 16 renderers must not keep
+    /// longer the right animation trigger: 17 renderers must not keep
     /// running at 30fps behind a closed window. Follow actual visibility.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1073,21 +1213,16 @@ final class PreviewHudView: NSView {
     }
 
     private func startAnimating() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.time += 1.0 / 30.0
-                self.needsDisplay = true
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        clock.register(self)
     }
 
     func stopAnimating() {
-        timer?.invalidate()
-        timer = nil
+        clock.unregister(self)
+    }
+
+    func advanceFrame(dt: TimeInterval) {
+        time += CGFloat(dt)
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1096,7 +1231,14 @@ final class PreviewHudView: NSView {
         let t = Double(time)
         let level = SyntheticSpeech.level(at: t)
         let spectrum = SyntheticSpeech.spectrum(at: t, level: level)
-        renderer.render(in: ctx, bounds: bounds, t: time, dt: 1.0 / 30.0,
-                        level: CGFloat(level), spectrum: spectrum.map { CGFloat($0) })
+        if spectrumBuffer.count != spectrum.count {
+            spectrumBuffer = spectrum.map { CGFloat($0) }
+        } else {
+            for i in spectrum.indices {
+                spectrumBuffer[i] = CGFloat(spectrum[i])
+            }
+        }
+        renderer.render(in: ctx, bounds: bounds, t: time, dt: CGFloat(clock.interval),
+                        level: CGFloat(level), spectrum: spectrumBuffer)
     }
 }
