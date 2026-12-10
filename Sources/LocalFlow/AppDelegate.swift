@@ -1413,11 +1413,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func drawStatusIcon() {
         guard let statusIconPose else { return }
-        statusItem.button?.image = WaveIcon.image(
+        let image = WaveIcon.image(
             statusIconPose,
             frame: statusIconFrame,
             accessibilityDescription: AppIdentity.current.name
         )
+        if statusItem.button?.image !== image {
+            statusItem.button?.image = image
+        }
     }
 
     private func refreshStatusUI() {
