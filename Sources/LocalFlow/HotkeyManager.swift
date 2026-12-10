@@ -233,6 +233,30 @@ final class HotkeyManager {
     /// events entirely (sleep/wake, TCC churn) — the owner should restart it.
     var onTapDied: (() -> Void)?
 
+    /// Test hook that replaces system event-tap creation, probe posting, and
+    /// health-check preconditions so probe verification, timeout fallback, and
+    /// generation cancellation can be exercised without Accessibility grants.
+    struct ProbeDriver {
+        var createTap: (CGEventTapOptions, _ deliverProbe: @escaping () -> Void) -> Bool
+        var tearDownTap: () -> Void = {}
+        var postProbe: () -> Void
+        var prepareHealthCheck: () -> Bool = { true }
+        var probeTimeout: TimeInterval = 0.8
+        var scheduleTimeout: (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private struct PendingProbe {
+        let generation: Int
+        let tapToken: Int
+        let sequence: Int
+        let timeout: DispatchWorkItem
+        let onObserved: () -> Void
+        let onTimeout: () -> Void
+    }
+
+    private let driver: ProbeDriver?
     private var tapHost: EventTapThread?
     // Touched only on the tap run loop (see performOnTapRunLoop).
     private var isDown = false
@@ -241,12 +265,24 @@ final class HotkeyManager {
     private var gesture = HandsFreeGesture()
     private var threadTap: CFMachPort?
     // Main-thread only.
-    private var probeSeen = false
     private var watchdog: Timer?
     private var missedProbes = 0
-    // Ties the 0.8s verification and health-check closures to their own
-    // start attempt, so a later start() can't be torn down by a stale one.
+    // Ties verification and health-check probes to their own start attempt,
+    // so a later start() or stop() can't be disturbed by a stale probe or timer.
     private var startGeneration = 0
+    private var tapToken = 0
+    private var activeTapToken: Int?
+    private var tapVerified = false
+    private var probeSequence = 0
+    private var pendingProbe: PendingProbe?
+
+    init(driver: ProbeDriver? = nil) {
+        self.driver = driver
+    }
+
+    deinit {
+        pendingProbe?.timeout.cancel()
+    }
 
     /// Runs `block` on the tap thread's run loop — the only place the
     /// tap-side state above may be touched once the tap is up. Runs inline
@@ -276,7 +312,6 @@ final class HotkeyManager {
     ///
     /// `completion(true/false)` runs on the main queue.
     func start(completion: @escaping (Bool) -> Void) {
-        startGeneration += 1
         stop()
         // .defaultTap (gated on Accessibility — which the app needs for
         // pasting anyway, so it's the grant users actually maintain) is
@@ -288,36 +323,118 @@ final class HotkeyManager {
 
     private func tryStart(options: [CGEventTapOptions], completion: @escaping (Bool) -> Void) {
         guard let option = options.first else {
-            DispatchQueue.main.async { completion(false) }
+            let generation = startGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.startGeneration else { return }
+                completion(false)
+            }
             return
         }
         let remaining = Array(options.dropFirst())
 
-        guard createTap(option) else {
+        tapToken += 1
+        let token = tapToken
+        guard installTap(option, token: token) else {
             tryStart(options: remaining, completion: completion)
             return
         }
+        activeTapToken = token
 
         let generation = startGeneration
-        probeSeen = false
-        postProbe()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self, generation == self.startGeneration else { return }
-            if self.probeSeen {
+        beginProbe(
+            generation: generation,
+            tapToken: token,
+            onObserved: { [weak self] in
+                guard let self, generation == self.startGeneration else { return }
+                self.tapVerified = true
                 DiagLog.log("event tap verified (%@)",
                       option == .listenOnly ? "listen-only" : "active")
                 self.startWatchdog()
                 completion(true)
-            } else {
+            },
+            onTimeout: { [weak self] in
+                guard let self, generation == self.startGeneration else { return }
                 DiagLog.log("event tap created (%@) but probe not delivered — stale permission? Trying next option",
                       option == .listenOnly ? "listen-only" : "active")
-                self.stop()
+                self.tearDownTap()
                 self.tryStart(options: remaining, completion: completion)
             }
+        )
+    }
+
+    private var probeTimeout: TimeInterval { driver?.probeTimeout ?? 0.8 }
+
+    private func scheduleProbeTimeout(_ delay: TimeInterval, work: DispatchWorkItem) {
+        if let driver {
+            driver.scheduleTimeout(delay, work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
-    private func createTap(_ option: CGEventTapOptions) -> Bool {
+    private func beginProbe(
+        generation: Int,
+        tapToken: Int,
+        onObserved: @escaping () -> Void,
+        onTimeout: @escaping () -> Void
+    ) {
+        cancelPendingProbe()
+        probeSequence += 1
+        let sequence = probeSequence
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard let pending = self.pendingProbe,
+                  pending.sequence == sequence,
+                  pending.generation == generation,
+                  generation == self.startGeneration,
+                  pending.tapToken == tapToken else { return }
+            self.pendingProbe = nil
+            pending.onTimeout()
+        }
+        pendingProbe = PendingProbe(
+            generation: generation,
+            tapToken: tapToken,
+            sequence: sequence,
+            timeout: timeout,
+            onObserved: onObserved,
+            onTimeout: onTimeout
+        )
+        if let driver {
+            driver.postProbe()
+        } else {
+            postProbe()
+        }
+        if pendingProbe?.sequence == sequence {
+            scheduleProbeTimeout(probeTimeout, work: timeout)
+        }
+    }
+
+    private func observeProbe(tapToken: Int) {
+        guard let pending = pendingProbe,
+              pending.generation == startGeneration,
+              pending.tapToken == tapToken else { return }
+        pending.timeout.cancel()
+        pendingProbe = nil
+        pending.onObserved()
+    }
+
+    private func cancelPendingProbe() {
+        pendingProbe?.timeout.cancel()
+        pendingProbe = nil
+    }
+
+    private func installTap(_ option: CGEventTapOptions, token: Int) -> Bool {
+        if let driver {
+            return driver.createTap(option) { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.observeProbe(tapToken: token)
+                }
+            }
+        }
+        return createTap(option, token: token)
+    }
+
+    private func createTap(_ option: CGEventTapOptions, token: Int) -> Bool {
         let initialKey = _key // _key can't change until start() returns
         let initialHandsFree = _handsFreeEnabled
         guard let host = EventTapThread(
@@ -337,7 +454,7 @@ final class HotkeyManager {
             handler: { [weak self] type, event, tap in
                 guard let self else { return false }
                 self.threadTap = tap
-                return self.handle(type: type, event: event)
+                return self.handle(type: type, event: event, tapToken: token)
             }
         ) else { return false }
         host.perform { [weak self] in self?.threadTap = host.tap }
@@ -376,8 +493,33 @@ final class HotkeyManager {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func checkHealth() {
-        guard let tap = tapHost?.tap else { return }
+    func checkHealth() {
+        guard tapVerified, let token = activeTapToken, prepareHealthCheck() else { return }
+
+        let generation = startGeneration
+        beginProbe(
+            generation: generation,
+            tapToken: token,
+            onObserved: { [weak self] in
+                guard let self, self.activeTapToken == token, generation == self.startGeneration else { return }
+                self.missedProbes = 0
+            },
+            onTimeout: { [weak self] in
+                guard let self, self.activeTapToken == token, generation == self.startGeneration else { return }
+                self.missedProbes += 1
+                DiagLog.log("hotkey health probe missed (%d/2)", self.missedProbes)
+                guard self.missedProbes >= 2 else { return }
+                self.missedProbes = 0
+                self.onTapDied?()
+            }
+        )
+    }
+
+    private func prepareHealthCheck() -> Bool {
+        if let driver {
+            return driver.prepareHealthCheck()
+        }
+        guard let tap = tapHost?.tap else { return false }
         // Catches a disable where the disable event itself never reached the
         // callback (the in-callback re-enable can't run if nothing arrives).
         if !CGEvent.tapIsEnabled(tap: tap) {
@@ -386,23 +528,7 @@ final class HotkeyManager {
         }
         // Secure input (a focused password field) legitimately suppresses
         // event delivery — don't declare the tap dead over it.
-        guard !IsSecureEventInputEnabled() else { return }
-
-        let generation = startGeneration
-        probeSeen = false
-        postProbe()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self, self.tapHost != nil, generation == self.startGeneration else { return }
-            if self.probeSeen {
-                self.missedProbes = 0
-                return
-            }
-            self.missedProbes += 1
-            DiagLog.log("hotkey health probe missed (%d/2)", self.missedProbes)
-            guard self.missedProbes >= 2 else { return }
-            self.missedProbes = 0
-            self.onTapDied?()
-        }
+        return !IsSecureEventInputEnabled()
     }
 
     /// Forgets an in-progress hold or hands-free lock without firing `onRelease`.
@@ -418,10 +544,23 @@ final class HotkeyManager {
     }
 
     func stop() {
+        startGeneration += 1
+        cancelPendingProbe()
         watchdog?.invalidate()
         watchdog = nil
         missedProbes = 0
-        probeSeen = false
+        tearDownTap()
+    }
+
+    private func tearDownTap() {
+        let hadTap = activeTapToken != nil
+        tapVerified = false
+        activeTapToken = nil
+        if let driver {
+            if hadTap { driver.tearDownTap() }
+            isDown = false
+            return
+        }
         guard let host = tapHost else {
             isDown = false
             let output = gesture.cancel()
@@ -506,7 +645,7 @@ final class HotkeyManager {
 
     /// Returns true when the event was LocalFlow's own health probe, so the
     /// tap callback can consume it instead of passing it on.
-    private func handle(type: CGEventType, event: CGEvent) -> Bool {
+    private func handle(type: CGEventType, event: CGEvent, tapToken: Int) -> Bool {
         // macOS disables taps that stall; re-enable and carry on.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let threadTap { CGEvent.tapEnable(tap: threadTap, enable: true) }
@@ -516,7 +655,9 @@ final class HotkeyManager {
             return false
         }
         if event.getIntegerValueField(.eventSourceUserData) == probeMagic {
-            DispatchQueue.main.async { self.probeSeen = true }
+            DispatchQueue.main.async { [weak self] in
+                self?.observeProbe(tapToken: tapToken)
+            }
             return true
         }
         guard type == .flagsChanged else { return false }

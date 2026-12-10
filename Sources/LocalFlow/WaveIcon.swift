@@ -4,7 +4,7 @@ import AppKit
 /// image so it follows the menubar's light and dark appearance. Geometry is on
 /// a 24-unit grid scaled to the 18 pt status item.
 enum WaveIcon {
-    enum Pose: Equatable {
+    enum Pose: Equatable, Hashable {
         /// Ready: seven dots trace a still, tapered wave.
         case idle
         /// Recording: five dots ride a travelling wave.
@@ -15,20 +15,71 @@ enum WaveIcon {
 
     /// Seconds between animation frames.
     static let frameInterval: TimeInterval = 0.11
+    /// Number of animation frames in one `.talking` loop.
+    static let talkingFrames = 8
+    /// Number of animation frames in one `.thinking` loop (five steps, held two frames each).
+    static let thinkingFrames = 10
+
+    private static let thinkingHoldFrames = 2
+
+    private struct CacheKey: Hashable {
+        let pose: Pose
+        let step: Int
+        let accessibilityDescription: String?
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cache: [CacheKey: NSImage] = [:]
 
     static func image(_ pose: Pose, frame: Int = 0, accessibilityDescription: String? = nil) -> NSImage {
+        let key = CacheKey(
+            pose: pose,
+            step: normalizedStep(for: pose, frame: frame),
+            accessibilityDescription: accessibilityDescription
+        )
+        cacheLock.lock()
+        if let cached = cache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let size = NSSize(width: 18, height: 18)
+        let step = key.step
         let image = NSImage(size: size, flipped: true) { _ in
             NSGraphicsContext.current?.cgContext.scaleBy(x: size.width / 24, y: size.height / 24)
-            draw(pose, frame: frame)
+            draw(pose, step: step)
             return true
         }
         image.isTemplate = true
         image.accessibilityDescription = accessibilityDescription
+
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let existing = cache[key] {
+            return existing
+        }
+        cache[key] = image
         return image
     }
 
-    private static func draw(_ pose: Pose, frame: Int) {
+    private static func normalizedStep(for pose: Pose, frame: Int) -> Int {
+        switch pose {
+        case .idle:
+            return 0
+        case .talking:
+            return normalizedModulo(frame, talkingFrames)
+        case .thinking:
+            return normalizedModulo(frame, thinkingFrames) / thinkingHoldFrames
+        }
+    }
+
+    private static func normalizedModulo(_ value: Int, _ modulus: Int) -> Int {
+        let remainder = value % modulus
+        return remainder >= 0 ? remainder : remainder + modulus
+    }
+
+    private static func draw(_ pose: Pose, step: Int) {
         switch pose {
         case .idle:
             for point in idleDots {
@@ -36,14 +87,14 @@ enum WaveIcon {
             }
         case .talking:
             // Eight phase steps make one loop, about 0.9 s.
-            let phase = CGFloat(frame % 8) * 0.8
+            let phase = CGFloat(step) * 0.8
             for index in 0..<5 {
                 let y = 12 - 5 * sin(phase + CGFloat(index) * 1.1)
                 dot(at: NSPoint(x: 4 + CGFloat(index) * 4, y: y), radius: 1.7)
             }
         case .thinking:
             // Each step holds for two frames so the fill reads as progress.
-            let lit = frame / 2 % 5 + 1
+            let lit = step + 1
             for index in 0..<5 {
                 dot(at: NSPoint(x: 4 + CGFloat(index) * 4, y: 12), radius: 1.7, alpha: index < lit ? 1 : 0.25)
             }

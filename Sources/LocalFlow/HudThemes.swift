@@ -157,13 +157,27 @@ func hudSmoothPath(_ path: CGMutablePath, through points: [CGPoint]) {
     }
 }
 
+/// Shared DeviceRGB color space reused across all HUD gradients and bitmaps.
+let hudDeviceRGBColorSpace = CGColorSpaceCreateDeviceRGB()
+
+func hudMakeGradient(stops: [(CGFloat, CGColor)]) -> CGGradient? {
+    var colors: [CGColor] = []
+    colors.reserveCapacity(stops.count)
+    var locations: [CGFloat] = []
+    locations.reserveCapacity(stops.count)
+    for (location, color) in stops {
+        locations.append(location)
+        colors.append(color)
+    }
+    return CGGradient(
+        colorsSpace: hudDeviceRGBColorSpace,
+        colors: colors as CFArray,
+        locations: locations
+    )
+}
+
 func hudLinearGradient(_ ctx: CGContext, from: CGPoint, to: CGPoint,
-                       stops: [(CGFloat, CGColor)], clippedTo path: CGPath? = nil) {
-    guard let gradient = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
-        colors: stops.map { $0.1 } as CFArray,
-        locations: stops.map { $0.0 }
-    ) else { return }
+                       gradient: CGGradient, clippedTo path: CGPath? = nil) {
     ctx.saveGState()
     if let path {
         ctx.addPath(path)
@@ -176,15 +190,72 @@ func hudLinearGradient(_ ctx: CGContext, from: CGPoint, to: CGPoint,
     ctx.restoreGState()
 }
 
+func hudLinearGradient(_ ctx: CGContext, from: CGPoint, to: CGPoint,
+                       stops: [(CGFloat, CGColor)], clippedTo path: CGPath? = nil) {
+    guard let gradient = hudMakeGradient(stops: stops) else { return }
+    hudLinearGradient(ctx, from: from, to: to, gradient: gradient, clippedTo: path)
+}
+
 func hudRadialGlow(_ ctx: CGContext, center: CGPoint, radius: CGFloat,
-                   stops: [(CGFloat, CGColor)]) {
-    guard let gradient = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
-        colors: stops.map { $0.1 } as CFArray,
-        locations: stops.map { $0.0 }
-    ) else { return }
+                   gradient: CGGradient) {
     ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
                            endCenter: center, endRadius: radius, options: [])
+}
+
+func hudRadialGlow(_ ctx: CGContext, center: CGPoint, radius: CGFloat,
+                   stops: [(CGFloat, CGColor)]) {
+    guard let gradient = hudMakeGradient(stops: stops) else { return }
+    hudRadialGlow(ctx, center: center, radius: radius, gradient: gradient)
+}
+
+/// Bounded newest-first history backed by a tail-appending array with a sliding
+/// head offset. Pushing a new sample and trimming expired samples are both O(1)
+/// amortized, avoiding O(N) `insert(..., at: 0)` shifts every frame.
+struct HudHistoryBuffer<Element> {
+    private var storage: [Element] = []
+    private var head = 0
+
+    var count: Int { storage.count - head }
+    var isEmpty: Bool { head >= storage.count }
+
+    /// Newest element (equivalent to `first` in a front-inserted array).
+    var newest: Element? { isEmpty ? nil : storage[storage.count - 1] }
+
+    /// Oldest element (equivalent to `last` in a front-inserted array).
+    var oldest: Element? { isEmpty ? nil : storage[head] }
+
+    /// Indexed newest-first: `0` is newest, `count - 1` is oldest.
+    subscript(age: Int) -> Element {
+        storage[storage.count - 1 - age]
+    }
+
+    mutating func push(_ element: Element, maxCount: Int) {
+        storage.append(element)
+        while count > maxCount {
+            dropOldest()
+        }
+    }
+
+    mutating func dropOldest() {
+        guard !isEmpty else { return }
+        head += 1
+        if head >= 64 && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
+    }
+
+    mutating func updateAll(_ body: (inout Element) -> Void) {
+        guard head < storage.count else { return }
+        for index in head..<storage.count {
+            body(&storage[index])
+        }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll(keepingCapacity: true)
+        head = 0
+    }
 }
 
 /// Per-frame voice features derived from the 12-band spectrum — the shared
@@ -264,11 +335,22 @@ struct VoiceFeatures {
 
 final class ClassicRenderer: HudRenderer {
     private static let pointCount = 56
+    private static let echoColor = CGColor(red: 0.45, green: 0.75, blue: 0.95, alpha: 0.18)
+    private static let shadowColor = CGColor(red: 0.30, green: 0.85, blue: 0.80, alpha: 0.55)
+    private static let fillColor = CGColor(red: 0.30, green: 0.85, blue: 0.80, alpha: 0.9)
+    private static let waveGradient = hudMakeGradient(stops: [
+        (0.00, HudColor("#40DED1").cg(1)),
+        (0.35, HudColor("#6BF0AE").cg(1)),
+        (0.68, HudColor("#8C9EF8").cg(1)),
+        (1.00, HudColor("#C285F2").cg(1)),
+    ])
     private var levels = [CGFloat](repeating: 0, count: ClassicRenderer.pointCount)
+    private var levelHead = 0
     private var smoothed: CGFloat = 0
 
     func reset() {
         levels = [CGFloat](repeating: 0, count: Self.pointCount)
+        levelHead = 0
         smoothed = 0
     }
 
@@ -278,25 +360,28 @@ final class ClassicRenderer: HudRenderer {
         smoothed = target > smoothed
             ? smoothed + (target - smoothed) * 0.7
             : smoothed * 0.78
-        levels.removeFirst()
-        levels.append(smoothed)
+        levels[levelHead] = smoothed
+        levelHead = (levelHead + 1) % Self.pointCount
 
         let scale = bounds.height / 64
         let maxAmplitude = (bounds.height - 24 * scale) / 2
 
         func wavePath(amplitudeScale: CGFloat) -> CGPath {
-            let n = levels.count
+            let n = Self.pointCount
             let inset: CGFloat = 26 * (bounds.width / 280)
             let step = (bounds.width - inset * 2) / CGFloat(n - 1)
             let midY = bounds.midY
             var top: [CGPoint] = []
             var bottom: [CGPoint] = []
+            top.reserveCapacity(n)
+            bottom.reserveCapacity(n)
             for i in 0..<n {
                 let u = CGFloat(i) / CGFloat(n - 1)
                 let envelope = pow(sin(.pi * u), 0.85)
                 let wobble = 0.82 + 0.18 * sin(t * 2.6 + CGFloat(i) * 0.45)
                 let breathing = (2.2 + 1.4 * sin(t * 2.0 + CGFloat(i) * 0.30)) * envelope * scale
-                let amplitude = max(breathing, levels[i] * maxAmplitude * envelope * wobble * amplitudeScale)
+                let sample = levels[(levelHead + i) % n]
+                let amplitude = max(breathing, sample * maxAmplitude * envelope * wobble * amplitudeScale)
                 let x = inset + CGFloat(i) * step
                 top.append(CGPoint(x: x, y: midY - amplitude))
                 bottom.append(CGPoint(x: x, y: midY + amplitude))
@@ -312,48 +397,50 @@ final class ClassicRenderer: HudRenderer {
 
         // Faint echo behind the main wave.
         ctx.addPath(wavePath(amplitudeScale: 1.35))
-        ctx.setFillColor(CGColor(red: 0.45, green: 0.75, blue: 0.95, alpha: 0.18))
+        ctx.setFillColor(Self.echoColor)
         ctx.fillPath()
 
         let wave = wavePath(amplitudeScale: 1.0)
 
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 14,
-                      color: CGColor(red: 0.30, green: 0.85, blue: 0.80, alpha: 0.55))
+        ctx.setShadow(offset: .zero, blur: 14, color: Self.shadowColor)
         ctx.addPath(wave)
-        ctx.setFillColor(CGColor(red: 0.30, green: 0.85, blue: 0.80, alpha: 0.9))
+        ctx.setFillColor(Self.fillColor)
         ctx.fillPath()
         ctx.restoreGState()
 
-        hudLinearGradient(
-            ctx,
-            from: CGPoint(x: 0, y: 0), to: CGPoint(x: bounds.width, y: 0),
-            stops: [
-                (0.00, HudColor("#40DED1").cg(1)),
-                (0.35, HudColor("#6BF0AE").cg(1)),
-                (0.68, HudColor("#8C9EF8").cg(1)),
-                (1.00, HudColor("#C285F2").cg(1)),
-            ],
-            clippedTo: wave
-        )
+        if let waveGradient = Self.waveGradient {
+            hudLinearGradient(
+                ctx,
+                from: CGPoint(x: 0, y: 0), to: CGPoint(x: bounds.width, y: 0),
+                gradient: waveGradient,
+                clippedTo: wave
+            )
+        }
     }
 }
 
 // MARK: - Typeset (molten strokes settle into an ink ribbon)
 
 final class TypesetRenderer: HudRenderer {
-    private var hist: [CGFloat] = []
+    private static let molten = HudRamp([(0, "#FFC46B"), (0.4, "#FF7E63"), (0.7, "#F65E8E"), (1, "#B07CF7")])
+    private static let ribbonGradient = hudMakeGradient(stops: [
+        (0.00, HudColor("#F4E9D4").cg(0.85)),
+        (0.72, HudColor("#F4E9D4").cg(0.95)),
+        (1.00, HudColor("#FFC46B").cg(1.0)),
+    ])
+    private static let caretGlowColor = HudColor("#FFC46B")
+    private static let caretFillColor = HudColor("#FFD68C")
+    private var hist = HudHistoryBuffer<CGFloat>()
     private let maxHist = 400
     private let speed: CGFloat = 1.9
     private let wetFrames = 46
-    private let molten = HudRamp([(0, "#FFC46B"), (0.4, "#FF7E63"), (0.7, "#F65E8E"), (1, "#B07CF7")])
 
-    func reset() { hist = [] }
+    func reset() { hist.removeAll() }
 
     func render(in ctx: CGContext, bounds: CGRect, t: CGFloat, dt: CGFloat,
                 level: CGFloat, spectrum: [CGFloat]) {
-        hist.insert(level, at: 0)
-        if hist.count > maxHist { hist.removeLast() }
+        hist.push(level, maxCount: maxHist)
 
         let penX = bounds.width - 44
         let base = bounds.height * 0.60
@@ -361,16 +448,17 @@ final class TypesetRenderer: HudRenderer {
 
         struct Entry { var x: CGFloat; var thickness: CGFloat; var wet: CGFloat; var lv: CGFloat }
         var entries: [Entry] = []
-        for (i, lv) in hist.enumerated() {
+        for i in 0..<hist.count {
             let x = penX - CGFloat(i) * speed
             if x < leftEdge { break }
+            let lv = hist[i]
             let wet = max(0, 1 - CGFloat(i) / CGFloat(wetFrames))
             let thickness = (1.4 + lv * 4.6) * (1 - wet * 0.85) + 0.8
             entries.append(Entry(x: x, thickness: thickness, wet: wet, lv: lv))
         }
 
         // Settled ink ribbon.
-        if entries.count > 2 {
+        if entries.count > 2, let ribbonGradient = Self.ribbonGradient {
             let tops = entries.map { CGPoint(x: $0.x, y: base - $0.thickness / 2) }
             let bots = entries.map { CGPoint(x: $0.x, y: base + $0.thickness / 2) }
             let ribbon = CGMutablePath()
@@ -382,11 +470,7 @@ final class TypesetRenderer: HudRenderer {
             hudLinearGradient(
                 ctx,
                 from: CGPoint(x: leftEdge, y: 0), to: CGPoint(x: penX, y: 0),
-                stops: [
-                    (0.00, HudColor("#F4E9D4").cg(0.85)),
-                    (0.72, HudColor("#F4E9D4").cg(0.95)),
-                    (1.00, HudColor("#FFC46B").cg(1.0)),
-                ],
+                gradient: ribbonGradient,
                 clippedTo: ribbon
             )
         }
@@ -398,7 +482,7 @@ final class TypesetRenderer: HudRenderer {
             if entry.lv < 0.05 { continue }
             let flick = entry.lv * bounds.height * 0.38 * entry.wet
             if flick < 1.5 { continue }
-            let c = molten.at(entry.lv * 0.65 + (1 - entry.wet) * 0.5)
+            let c = Self.molten.at(entry.lv * 0.65 + (1 - entry.wet) * 0.5)
             ctx.setStrokeColor(c.cg(0.28 + 0.72 * entry.wet))
             ctx.setLineWidth(2.2)
             ctx.setShadow(offset: .zero, blur: 7, color: c.cg(0.6 * entry.wet))
@@ -413,8 +497,8 @@ final class TypesetRenderer: HudRenderer {
         let glow = min(1, level * 2.2)
         ctx.saveGState()
         ctx.setShadow(offset: .zero, blur: 6 + glow * 10,
-                      color: HudColor("#FFC46B").cg(0.35 + glow * 0.55))
-        ctx.setFillColor(HudColor("#FFD68C").cg(on * (0.75 + glow * 0.25)))
+                      color: Self.caretGlowColor.cg(0.35 + glow * 0.55))
+        ctx.setFillColor(Self.caretFillColor.cg(on * (0.75 + glow * 0.25)))
         let caret = CGPath(roundedRect: CGRect(x: penX + 7, y: base - 12, width: 2.6, height: 24),
                            cornerWidth: 1.3, cornerHeight: 1.3, transform: nil)
         ctx.addPath(caret)
@@ -426,34 +510,46 @@ final class TypesetRenderer: HudRenderer {
 // MARK: - Aurora (scrolling spectrogram curtains)
 
 final class AuroraRenderer: HudRenderer {
-    private let cols = 110
-    private let bands = 12
-    private var history: [[CGFloat]] = []
-    private var bandColors: [HudColor] = []
-
-    init() {
+    private static let cols = 110
+    private static let bands = 12
+    private static let bandColors: [HudColor] = {
         let ramp = HudRamp([(0, "#3AF0A0"), (0.34, "#3DD6F5"), (0.64, "#6E7BFF"), (1, "#D96BFF")])
-        bandColors = (0..<bands).map { ramp.at(CGFloat($0) / CGFloat(bands - 1)) }
-    }
+        return (0..<bands).map { ramp.at(CGFloat($0) / CGFloat(bands - 1)) }
+    }()
+    private static let leftFadeGradient = hudMakeGradient(stops: [
+        (0, CGColor(gray: 0, alpha: 1)),
+        (1, CGColor(gray: 0, alpha: 0)),
+    ])
+    private static let topFadeGradient = hudMakeGradient(stops: [
+        (0, CGColor(gray: 0, alpha: 0.9)),
+        (1, CGColor(gray: 0, alpha: 0)),
+    ])
+    private static let bottomFadeGradient = hudMakeGradient(stops: [
+        (0, CGColor(gray: 0, alpha: 0)),
+        (1, CGColor(gray: 0, alpha: 0.9)),
+    ])
+    private static let leadColor = HudColor("#BEFFE6")
+    private var history = HudHistoryBuffer<[CGFloat]>()
+    private var pix = [UInt8](repeating: 0, count: AuroraRenderer.cols * AuroraRenderer.bands * 4)
 
-    func reset() { history = [] }
+    func reset() { history.removeAll() }
 
     func render(in ctx: CGContext, bounds: CGRect, t: CGFloat, dt: CGFloat,
                 level: CGFloat, spectrum: [CGFloat]) {
-        history.insert(spectrum, at: 0)
-        if history.count > cols { history.removeLast() }
+        let cols = Self.cols
+        let bands = Self.bands
+        history.push(spectrum, maxCount: cols)
 
         // Tiny bitmap, scaled up with interpolation for the soft curtain look.
-        var pix = [UInt8](repeating: 0, count: cols * bands * 4)
         for x in 0..<cols {
             let age = cols - 1 - x // rightmost pixel = newest column
             let column = age < history.count ? history[age] : nil
             let fresh = 1 - CGFloat(age) / CGFloat(cols)
             for y in 0..<bands {
                 let band = bands - 1 - y // low frequencies at the bottom
-                let energy = column?[band] ?? 0
+                let energy = column.flatMap { band < $0.count ? $0[band] : 0 } ?? 0
                 let alpha = min(1, energy * (0.30 + 0.70 * fresh) * 1.5)
-                let c = bandColors[band]
+                let c = Self.bandColors[band]
                 let idx = (y * cols + x) * 4
                 pix[idx] = UInt8(c.r * alpha)
                 pix[idx + 1] = UInt8(c.g * alpha)
@@ -464,7 +560,7 @@ final class AuroraRenderer: HudRenderer {
         guard let provider = CGDataProvider(data: Data(pix) as CFData),
               let image = CGImage(
                   width: cols, height: bands, bitsPerComponent: 8, bitsPerPixel: 32,
-                  bytesPerRow: cols * 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bytesPerRow: cols * 4, space: hudDeviceRGBColorSpace,
                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                   provider: provider, decode: nil, shouldInterpolate: true,
                   intent: .defaultIntent
@@ -490,20 +586,26 @@ final class AuroraRenderer: HudRenderer {
         // Fade the trailing edge and feather top/bottom.
         ctx.saveGState()
         ctx.setBlendMode(.destinationOut)
-        hudLinearGradient(ctx, from: .zero, to: CGPoint(x: bounds.width * 0.35, y: 0),
-                          stops: [(0, CGColor(gray: 0, alpha: 1)), (1, CGColor(gray: 0, alpha: 0))],
-                          clippedTo: CGPath(rect: CGRect(x: 0, y: 0, width: bounds.width * 0.35, height: bounds.height), transform: nil))
-        hudLinearGradient(ctx, from: .zero, to: CGPoint(x: 0, y: 10),
-                          stops: [(0, CGColor(gray: 0, alpha: 0.9)), (1, CGColor(gray: 0, alpha: 0))],
-                          clippedTo: CGPath(rect: CGRect(x: 0, y: 0, width: bounds.width, height: 10), transform: nil))
-        hudLinearGradient(ctx, from: CGPoint(x: 0, y: bounds.height - 10), to: CGPoint(x: 0, y: bounds.height),
-                          stops: [(0, CGColor(gray: 0, alpha: 0)), (1, CGColor(gray: 0, alpha: 0.9))],
-                          clippedTo: CGPath(rect: CGRect(x: 0, y: bounds.height - 10, width: bounds.width, height: 10), transform: nil))
+        if let leftFadeGradient = Self.leftFadeGradient {
+            hudLinearGradient(ctx, from: .zero, to: CGPoint(x: bounds.width * 0.35, y: 0),
+                              gradient: leftFadeGradient,
+                              clippedTo: CGPath(rect: CGRect(x: 0, y: 0, width: bounds.width * 0.35, height: bounds.height), transform: nil))
+        }
+        if let topFadeGradient = Self.topFadeGradient {
+            hudLinearGradient(ctx, from: .zero, to: CGPoint(x: 0, y: 10),
+                              gradient: topFadeGradient,
+                              clippedTo: CGPath(rect: CGRect(x: 0, y: 0, width: bounds.width, height: 10), transform: nil))
+        }
+        if let bottomFadeGradient = Self.bottomFadeGradient {
+            hudLinearGradient(ctx, from: CGPoint(x: 0, y: bounds.height - 10), to: CGPoint(x: 0, y: bounds.height),
+                              gradient: bottomFadeGradient,
+                              clippedTo: CGPath(rect: CGRect(x: 0, y: bounds.height - 10, width: bounds.width, height: 10), transform: nil))
+        }
         ctx.restoreGState()
 
         // Bright leading line at the newest column.
         let lead = min(1, level * 2.5)
-        ctx.setFillColor(HudColor("#BEFFE6").cg(0.12 + lead * 0.5))
+        ctx.setFillColor(Self.leadColor.cg(0.12 + lead * 0.5))
         ctx.fill(CGRect(x: bounds.width - 22, y: 10, width: 1.6, height: bounds.height - 20))
     }
 }
@@ -511,6 +613,13 @@ final class AuroraRenderer: HudRenderer {
 // MARK: - Bolide (particle comet, color encodes age)
 
 final class BolideRenderer: HudRenderer {
+    private static let cool = HudRamp([(0, "#FFF7E8"), (0.22, "#FFC46B"), (0.5, "#FF6B5E"), (0.78, "#8B6BFF"), (1, "#3D4E8C")])
+    private static let headGlowGradient = hudMakeGradient(stops: [
+        (0.00, HudColor("#FFF7E8").cg(0.95)),
+        (0.35, HudColor("#FFC46B").cg(0.55)),
+        (1.00, HudColor("#FF785A").cg(0)),
+    ])
+    private static let coreColor = HudColor("#FFFBF0").cg(0.95)
     private struct Particle {
         var x, y, vx, vy, life, age, radius: CGFloat
     }
@@ -518,7 +627,6 @@ final class BolideRenderer: HudRenderer {
     private var smoothed: CGFloat = 0
     private var emitCarry: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let cool = HudRamp([(0, "#FFF7E8"), (0.22, "#FFC46B"), (0.5, "#FF6B5E"), (0.78, "#8B6BFF"), (1, "#3D4E8C")])
 
     func reset() {
         particles = []
@@ -570,7 +678,7 @@ final class BolideRenderer: HudRenderer {
             p.y += p.vy * dt + sin(t * 3 + p.x * 0.05) * 6 * dt
             p.vy *= 0.99
             let u = p.age / p.life
-            let c = cool.at(u)
+            let c = Self.cool.at(u)
             ctx.setFillColor(c.cg((1 - u) * 0.9))
             let r = p.radius * (1 - u * 0.55)
             ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
@@ -580,12 +688,11 @@ final class BolideRenderer: HudRenderer {
 
         // The head.
         let R = 5 + smoothed * 15
-        hudRadialGlow(ctx, center: CGPoint(x: headX, y: headY), radius: R * 2.6, stops: [
-            (0.00, HudColor("#FFF7E8").cg(0.95)),
-            (0.35, HudColor("#FFC46B").cg(0.55)),
-            (1.00, HudColor("#FF785A").cg(0)),
-        ])
-        ctx.setFillColor(HudColor("#FFFBF0").cg(0.95))
+        if let headGlowGradient = Self.headGlowGradient {
+            hudRadialGlow(ctx, center: CGPoint(x: headX, y: headY), radius: R * 2.6,
+                          gradient: headGlowGradient)
+        }
+        ctx.setFillColor(Self.coreColor)
         let core = 2.4 + smoothed * 3.4
         ctx.fillEllipse(in: CGRect(x: headX - core, y: headY - core, width: core * 2, height: core * 2))
         ctx.restoreGState()
@@ -595,6 +702,10 @@ final class BolideRenderer: HudRenderer {
 // MARK: - Mercury (liquid surface with iridescent sheen)
 
 final class MercuryRenderer: HudRenderer {
+    private static let depthGradient = hudMakeGradient(stops: [
+        (0, HudColor("#171A24").cg(0)),
+        (1, HudColor("#171A24").cg(0.72)),
+    ])
     private let n = 72
     private var heights: [CGFloat]
     private var velocities: [CGFloat]
@@ -632,6 +743,7 @@ final class MercuryRenderer: HudRenderer {
         let inset: CGFloat = 16
         let step = (bounds.width - inset * 2) / CGFloat(n - 1)
         var pts: [CGPoint] = []
+        pts.reserveCapacity(n)
         for i in 0..<n {
             let u = CGFloat(i) / CGFloat(n - 1)
             let envelope = pow(sin(.pi * u), 0.5)
@@ -649,6 +761,7 @@ final class MercuryRenderer: HudRenderer {
 
         // Iridescent, slowly hue-shifting fill.
         var stops: [(CGFloat, CGColor)] = []
+        stops.reserveCapacity(6)
         let base = (t * 26).truncatingRemainder(dividingBy: 360)
         for s in 0...5 {
             let hue = (160 + (base + CGFloat(s) * 38).truncatingRemainder(dividingBy: 160)) / 360
@@ -658,9 +771,11 @@ final class MercuryRenderer: HudRenderer {
         hudLinearGradient(ctx, from: CGPoint(x: 0, y: 0), to: CGPoint(x: bounds.width, y: 0),
                           stops: stops, clippedTo: body)
         // Depth shading.
-        hudLinearGradient(ctx, from: CGPoint(x: 0, y: baseY - h * 0.3), to: CGPoint(x: 0, y: h),
-                          stops: [(0, HudColor("#171A24").cg(0)), (1, HudColor("#171A24").cg(0.72))],
-                          clippedTo: body)
+        if let depthGradient = Self.depthGradient {
+            hudLinearGradient(ctx, from: CGPoint(x: 0, y: baseY - h * 0.3), to: CGPoint(x: 0, y: h),
+                              gradient: depthGradient,
+                              clippedTo: body)
+        }
 
         // Specular surface line, brighter toward the fresh (right) end.
         ctx.saveGState()
@@ -689,6 +804,15 @@ final class LiquidGlassRenderer: HudRenderer {
     // in lockstep.
     private static let layerScales: [CGFloat] = [1.0, 0.66, 0.42]
     private static let layerSpeeds: [CGFloat] = [1.0, 1.34, 0.78]
+    private static let intelligence = HudRamp([
+        (0.00, "#0A84FF"),
+        (0.25, "#BF5AF2"),
+        (0.50, "#FF375F"),
+        (0.75, "#FF9F0A"),
+        (1.00, "#0A84FF"),
+    ])
+    private static let coolTint = HudColor("#4A8FFF")
+    private static let warmTint = HudColor("#FF6841")
 
     // Half-heights of the symmetric bars, one spring per bar per layer.
     private var heights = [CGFloat](repeating: 0, count: layerCount * barCount)
@@ -700,15 +824,6 @@ final class LiquidGlassRenderer: HudRenderer {
     private var gradientPhase: CGFloat = 0
     private var kick: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let intelligence = HudRamp([
-        (0.00, "#0A84FF"),
-        (0.25, "#BF5AF2"),
-        (0.50, "#FF375F"),
-        (0.75, "#FF9F0A"),
-        (1.00, "#0A84FF"),
-    ])
-    private let coolTint = HudColor("#4A8FFF")
-    private let warmTint = HudColor("#FF6841")
 
     func reset() {
         heights = [CGFloat](repeating: 0, count: Self.layerCount * Self.barCount)
@@ -804,15 +919,15 @@ final class LiquidGlassRenderer: HudRenderer {
             for position in Self.gradientLocations {
                 let palettePosition = (position + gradientPhase + CGFloat(layer) * 0.14)
                     .truncatingRemainder(dividingBy: 1)
-                var color = intelligence.at(palettePosition)
+                var color = Self.intelligence.at(palettePosition)
                 if pitchBias > 0 {
-                    color = HudColor.lerp(color, coolTint, pitchBias * 0.28)
+                    color = HudColor.lerp(color, Self.coolTint, pitchBias * 0.28)
                 } else {
-                    color = HudColor.lerp(color, warmTint, -pitchBias * 0.28)
+                    color = HudColor.lerp(color, Self.warmTint, -pitchBias * 0.28)
                 }
                 colors.append(color.cg(1))
             }
-            return CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            return CGGradient(colorsSpace: hudDeviceRGBColorSpace,
                               colors: colors as CFArray,
                               locations: Self.gradientLocations)
         }
@@ -870,14 +985,23 @@ final class LiquidGlassRenderer: HudRenderer {
 // MARK: - Ticker (chart recorder tape, single ink trace)
 
 final class TickerRenderer: HudRenderer {
-    private var samples: [CGFloat] = []
+    private static let tapeGradient = hudMakeGradient(stops: [
+        (0, HudColor("#E6E0D2").cg(1)),
+        (0.5, HudColor("#EDE7DA").cg(1)),
+        (1, HudColor("#E2DBCC").cg(1)),
+    ])
+    private static let rulingColor = HudColor("#2E3038").cg(0.10)
+    private static let midlineColor = HudColor("#2E3038").cg(0.14)
+    private static let inkColor = HudColor("#2E3038").cg(1)
+    private static let peakColor = HudColor("#FF4D3D").cg(1)
+    private var samples = HudHistoryBuffer<CGFloat>()
     private let maxSamples = 600
     private var phase: CGFloat = 0
     private let speed: CGFloat = 2.1
     private var voice = VoiceFeatures()
 
     func reset() {
-        samples = []
+        samples.removeAll()
         phase = 0
         voice.reset()
     }
@@ -890,15 +1014,16 @@ final class TickerRenderer: HudRenderer {
         phase += dt * (18 + 130 * voice.centroid)
         var s = level * sin(phase) * (0.72 + 0.28 * sin(phase * 0.31))
         if level < 0.05 { s = 0.012 * sin(t * 6) }
-        samples.insert(s, at: 0)
-        if samples.count > maxSamples { samples.removeLast() }
+        samples.push(s, maxCount: maxSamples)
 
         let pad: CGFloat = 9
         let tape = CGPath(roundedRect: CGRect(x: pad, y: pad, width: bounds.width - pad * 2, height: bounds.height - pad * 2),
                           cornerWidth: 7, cornerHeight: 7, transform: nil)
-        hudLinearGradient(ctx, from: CGPoint(x: 0, y: pad), to: CGPoint(x: 0, y: bounds.height - pad),
-                          stops: [(0, HudColor("#E6E0D2").cg(1)), (0.5, HudColor("#EDE7DA").cg(1)), (1, HudColor("#E2DBCC").cg(1))],
-                          clippedTo: tape)
+        if let tapeGradient = Self.tapeGradient {
+            hudLinearGradient(ctx, from: CGPoint(x: 0, y: pad), to: CGPoint(x: 0, y: bounds.height - pad),
+                              gradient: tapeGradient,
+                              clippedTo: tape)
+        }
 
         ctx.saveGState()
         ctx.addPath(tape)
@@ -906,7 +1031,7 @@ final class TickerRenderer: HudRenderer {
 
         // Scrolling ruling.
         let offX = (t * 34).truncatingRemainder(dividingBy: 16)
-        ctx.setStrokeColor(HudColor("#2E3038").cg(0.10))
+        ctx.setStrokeColor(Self.rulingColor)
         ctx.setLineWidth(1)
         var gx = bounds.width
         while gx > 0 {
@@ -915,7 +1040,7 @@ final class TickerRenderer: HudRenderer {
             gx -= 16
         }
         ctx.strokePath()
-        ctx.setStrokeColor(HudColor("#2E3038").cg(0.14))
+        ctx.setStrokeColor(Self.midlineColor)
         ctx.move(to: CGPoint(x: pad, y: bounds.height / 2))
         ctx.addLine(to: CGPoint(x: bounds.width - pad, y: bounds.height / 2))
         ctx.strokePath()
@@ -924,14 +1049,14 @@ final class TickerRenderer: HudRenderer {
         let penX = bounds.width - 30
         let mid = bounds.height / 2
         let amp = (bounds.height - pad * 2) * 0.40
-        ctx.setStrokeColor(HudColor("#2E3038").cg(1))
+        ctx.setStrokeColor(Self.inkColor)
         ctx.setLineWidth(1.7)
         ctx.setLineJoin(.round)
         var started = false
-        for (i, sample) in samples.enumerated() {
+        for i in 0..<samples.count {
             let x = penX - CGFloat(i) * speed
             if x < pad + 3 { break }
-            let y = mid - sample * amp
+            let y = mid - samples[i] * amp
             if !started {
                 ctx.move(to: CGPoint(x: x, y: y))
                 started = true
@@ -942,20 +1067,21 @@ final class TickerRenderer: HudRenderer {
         ctx.strokePath()
 
         // Red peak stamps.
-        ctx.setFillColor(HudColor("#FF4D3D").cg(1))
+        ctx.setFillColor(Self.peakColor)
         var j = 0
         while j < samples.count {
-            if abs(samples[j]) > 0.58 {
+            let sample = samples[j]
+            if abs(sample) > 0.58 {
                 let px = penX - CGFloat(j) * speed
                 if px < pad + 3 { break }
-                let py = mid - samples[j] * amp
+                let py = mid - sample * amp
                 ctx.fillEllipse(in: CGRect(x: px - 2.1, y: py - 2.1, width: 4.2, height: 4.2))
             }
             j += 2
         }
 
         // Pen head.
-        let py = mid - (samples.first ?? 0) * amp
+        let py = mid - (samples.newest ?? 0) * amp
         ctx.move(to: CGPoint(x: penX + 9, y: py - 4))
         ctx.addLine(to: CGPoint(x: penX + 1.5, y: py))
         ctx.addLine(to: CGPoint(x: penX + 9, y: py + 4))
@@ -968,6 +1094,12 @@ final class TickerRenderer: HudRenderer {
 // MARK: - Constellation (syllables become stars, phrases link)
 
 final class ConstellationRenderer: HudRenderer {
+    private static let microstarColor = HudColor("#E6EBFF")
+    private static let linkColor = HudColor("#6C8FD0")
+    private static let starGlowInner = HudColor("#FFEFC4")
+    private static let starGlowOuter = HudColor("#FFE9B8")
+    private static let starCoreColor = HudColor("#FAF6EB")
+    private static let starFlareColor = HudColor("#FFF4D6")
     private struct Star {
         var x, y, brightness: CGFloat
         var band: Int // the spectrum band the syllable lived in — its pulse source
@@ -1013,7 +1145,7 @@ final class ConstellationRenderer: HudRenderer {
             let by = 7 + CGFloat((i * 211) % 613) / 613 * (bounds.height - 14)
             let r = 0.5 + CGFloat((i * 37) % 89) / 89 * 0.9
             let a = 0.09 + 0.09 * sin(t * 1.6 + CGFloat(i) * 0.7)
-            ctx.setFillColor(HudColor("#E6EBFF").cg(a))
+            ctx.setFillColor(Self.microstarColor.cg(a))
             ctx.fill(CGRect(x: bx, y: by, width: r, height: r))
         }
 
@@ -1022,7 +1154,7 @@ final class ConstellationRenderer: HudRenderer {
         for i in 1..<max(1, stars.count) {
             let a = stars[i - 1], b = stars[i]
             guard a.phrase == b.phrase else { continue }
-            ctx.setStrokeColor(HudColor("#6C8FD0").cg(0.14 + 0.34 * min(a.brightness, b.brightness)))
+            ctx.setStrokeColor(Self.linkColor.cg(0.14 + 0.34 * min(a.brightness, b.brightness)))
             ctx.move(to: CGPoint(x: a.x, y: a.y))
             ctx.addLine(to: CGPoint(x: b.x, y: b.y))
             ctx.strokePath()
@@ -1036,15 +1168,15 @@ final class ConstellationRenderer: HudRenderer {
             let twinkle = 0.68 + 0.32 * min(1, energy)
             let R = (1 + star.brightness * 2.2) * twinkle
             hudRadialGlow(ctx, center: CGPoint(x: star.x, y: star.y), radius: R * 3, stops: [
-                (0.0, HudColor("#FFEFC4").cg(0.9 * twinkle)),
-                (0.4, HudColor("#FFE9B8").cg(0.35 * star.brightness)),
-                (1.0, HudColor("#FFE9B8").cg(0)),
+                (0.0, Self.starGlowInner.cg(0.9 * twinkle)),
+                (0.4, Self.starGlowOuter.cg(0.35 * star.brightness)),
+                (1.0, Self.starGlowOuter.cg(0)),
             ])
-            ctx.setFillColor(HudColor("#FAF6EB").cg(0.85 * twinkle))
+            ctx.setFillColor(Self.starCoreColor.cg(0.85 * twinkle))
             let core = max(0.7, R * 0.55)
             ctx.fillEllipse(in: CGRect(x: star.x - core, y: star.y - core, width: core * 2, height: core * 2))
             if star.brightness > 0.68 {
-                ctx.setStrokeColor(HudColor("#FFF4D6").cg(0.45 * twinkle))
+                ctx.setStrokeColor(Self.starFlareColor.cg(0.45 * twinkle))
                 ctx.setLineWidth(0.8)
                 ctx.move(to: CGPoint(x: star.x - R * 2.4, y: star.y))
                 ctx.addLine(to: CGPoint(x: star.x + R * 2.4, y: star.y))
@@ -1059,20 +1191,22 @@ final class ConstellationRenderer: HudRenderer {
 // MARK: - Loom (voice as weft, woven pick by pick)
 
 final class LoomRenderer: HudRenderer {
+    private static let threads = ["#E85D4A", "#F2B94B", "#3FBF8F", "#4C6EE6"].map { HudColor($0) }
+    private static let linen = HudColor("#E8DFC8")
+    private static let warpColor = linen.cg(0.10)
+    private static let shuttleColor = linen.cg(0.92)
     private struct Pick {
         var rows: Int
         var colorIndex: Int
         var quiet: Bool
     }
-    private var picks: [Pick] = []
+    private var picks = HudHistoryBuffer<Pick>()
     private var accumulator: CGFloat = 0
     private var smoothed: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let threads = ["#E85D4A", "#F2B94B", "#3FBF8F", "#4C6EE6"].map { HudColor($0) }
-    private let linen = HudColor("#E8DFC8")
 
     func reset() {
-        picks = []
+        picks.removeAll()
         accumulator = 0
         smoothed = 0
         voice.reset()
@@ -1090,17 +1224,16 @@ final class LoomRenderer: HudRenderer {
             // sibilant high-band energy pushes it a step brighter — no dice.
             let c = voice.centroid + min(0.24, voice.high * 0.12)
             let colorIndex = max(0, min(3, Int(c * 4)))
-            picks.insert(Pick(
+            let maxPicks = Int(ceil(bounds.width / pickWidth)) + 2
+            picks.push(Pick(
                 rows: smoothed < 0.05 ? 1 : 1 + Int((smoothed * 9).rounded()),
                 colorIndex: colorIndex,
                 quiet: smoothed < 0.05
-            ), at: 0)
-            let maxPicks = Int(ceil(bounds.width / pickWidth)) + 2
-            if picks.count > maxPicks { picks.removeLast() }
+            ), maxCount: maxPicks)
         }
 
         // Warp threads.
-        ctx.setStrokeColor(linen.cg(0.10))
+        ctx.setStrokeColor(Self.warpColor)
         ctx.setLineWidth(1)
         var x: CGFloat = 9
         while x < bounds.width - 6 {
@@ -1114,13 +1247,14 @@ final class LoomRenderer: HudRenderer {
         let mid = bounds.height / 2
         let cellH: CGFloat = 4.4
         let right = bounds.width - 26
-        for (i, pick) in picks.enumerated() {
+        for i in 0..<picks.count {
+            let pick = picks[i]
             let px = right - CGFloat(i) * pickWidth
             if px < 10 { break }
             let fade = px < 44 ? (px - 10) / 34 : 1
             for row in 0..<pick.rows {
                 let yy = mid + (CGFloat(row) - CGFloat(pick.rows - 1) / 2) * cellH
-                let color = pick.quiet ? linen : threads[pick.colorIndex]
+                let color = pick.quiet ? Self.linen : Self.threads[pick.colorIndex]
                 let shade: CGFloat = (i + row) % 2 == 0 ? 1 : 0.76
                 let alpha = (pick.quiet ? 0.42 : 0.95) * fade
                 ctx.setFillColor(HudColor(r: color.r * shade, g: color.g * shade, b: color.b * shade).cg(alpha))
@@ -1134,7 +1268,7 @@ final class LoomRenderer: HudRenderer {
 
         // Shuttle riding the newest pick.
         let sh = 2 + smoothed * 11
-        ctx.setFillColor(linen.cg(0.92))
+        ctx.setFillColor(Self.shuttleColor)
         let shuttle = CGPath(roundedRect: CGRect(x: right + 6, y: mid - sh, width: 3.2, height: sh * 2),
                              cornerWidth: 1.6, cornerHeight: 1.6, transform: nil)
         ctx.addPath(shuttle)
@@ -1145,6 +1279,23 @@ final class LoomRenderer: HudRenderer {
 // MARK: - Vapor (breath wisps that condense and vanish)
 
 final class VaporRenderer: HudRenderer {
+    private static let mint = HudColor("#A8F0DC")
+    private static let lavender = HudColor("#C9B8FF")
+    // Quantized puff glow LUT (max per-channel error < 0.22/255) avoids
+    // allocating up to 140 CGGradients every frame.
+    private static let puffGradientSteps = 128
+    private static let puffGradients: [CGGradient] = (0..<puffGradientSteps).compactMap { step in
+        let u = CGFloat(step) / CGFloat(puffGradientSteps - 1)
+        let c = HudColor.lerp(mint, lavender, u)
+        return hudMakeGradient(stops: [
+            (0, c.cg((1 - u) * 0.15)),
+            (1, c.cg(0)),
+        ])
+    }
+    private static let sourceGlowGradient = hudMakeGradient(stops: [
+        (0, HudColor("#EAF4F4").cg(1)),
+        (1, HudColor("#EAF4F4").cg(0)),
+    ])
     private struct Puff {
         var x, y, vx, vy, radius, life, age, seed: CGFloat
     }
@@ -1152,8 +1303,6 @@ final class VaporRenderer: HudRenderer {
     private var smoothed: CGFloat = 0
     private var emitCarry: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let mint = HudColor("#A8F0DC")
-    private let lavender = HudColor("#C9B8FF")
 
     func reset() {
         puffs = []
@@ -1198,6 +1347,7 @@ final class VaporRenderer: HudRenderer {
         ctx.setBlendMode(.screen)
         var alive: [Puff] = []
         alive.reserveCapacity(puffs.count)
+        let maxGradientIndex = Self.puffGradients.count - 1
         for var p in puffs {
             p.age += dt
             if p.age >= p.life || p.x < -24 { continue }
@@ -1207,11 +1357,11 @@ final class VaporRenderer: HudRenderer {
             p.vx *= 0.995
             p.vy -= 1.4 * dt
             let R = p.radius * (1 + u * 3.4)
-            let c = HudColor.lerp(mint, lavender, u)
-            hudRadialGlow(ctx, center: CGPoint(x: p.x, y: p.y), radius: R, stops: [
-                (0, c.cg((1 - u) * 0.15)),
-                (1, c.cg(0)),
-            ])
+            if maxGradientIndex >= 0 {
+                let idx = max(0, min(maxGradientIndex, Int((u * CGFloat(maxGradientIndex)).rounded())))
+                hudRadialGlow(ctx, center: CGPoint(x: p.x, y: p.y), radius: R,
+                              gradient: Self.puffGradients[idx])
+            }
             alive.append(p)
         }
         puffs = alive
@@ -1219,16 +1369,22 @@ final class VaporRenderer: HudRenderer {
 
         // Breath source glow.
         let sourceR = 9 + smoothed * 26
-        hudRadialGlow(ctx, center: CGPoint(x: ex + 8, y: ey), radius: sourceR, stops: [
-            (0, HudColor("#EAF4F4").cg(0.10 + smoothed * 0.5)),
-            (1, HudColor("#EAF4F4").cg(0)),
-        ])
+        if let sourceGlowGradient = Self.sourceGlowGradient {
+            ctx.saveGState()
+            ctx.setAlpha(min(1, max(0, 0.10 + smoothed * 0.5)))
+            hudRadialGlow(ctx, center: CGPoint(x: ex + 8, y: ey), radius: sourceR,
+                          gradient: sourceGlowGradient)
+            ctx.restoreGState()
+        }
     }
 }
 
 // MARK: - Sonar (syllables fire pings that travel left)
 
 final class SonarRenderer: HudRenderer {
+    private static let snowColor = HudColor("#9ADCE8")
+    private static let ringPrimaryColor = HudColor("#45E8D0")
+    private static let ringSecondaryColor = HudColor("#7FF2A9")
     private struct Ring {
         var x, y, radius, alpha, growth, decay, width: CGFloat
     }
@@ -1280,22 +1436,23 @@ final class SonarRenderer: HudRenderer {
             var mx = (baseX - t * 3 * s).truncatingRemainder(dividingBy: bounds.width)
             if mx < 0 { mx += bounds.width }
             let my = 6 + CGFloat((i * 197) % 701) / 701 * (bounds.height - 12)
-            ctx.setFillColor(HudColor("#9ADCE8").cg(0.05 + 0.05 * s))
+            ctx.setFillColor(Self.snowColor.cg(0.05 + 0.05 * s))
             ctx.fill(CGRect(x: mx, y: my, width: 1.1, height: 1.1))
         }
 
         ctx.setLineCap(.round)
         var alive: [Ring] = []
+        alive.reserveCapacity(rings.count)
         for var ring in rings {
             ring.radius += ring.growth * dt
             ring.x -= 46 * dt
             ring.alpha *= pow(ring.decay, dt)
             if ring.alpha < 0.02 || ring.x + ring.radius < 0 { continue }
-            ctx.setStrokeColor(HudColor("#45E8D0").cg(ring.alpha))
+            ctx.setStrokeColor(Self.ringPrimaryColor.cg(ring.alpha))
             ctx.setLineWidth(ring.width)
             strokeArc(ctx, center: CGPoint(x: ring.x, y: ring.y), radius: ring.radius,
                       from: .pi * 0.62, to: .pi * 1.38)
-            ctx.setStrokeColor(HudColor("#7FF2A9").cg(ring.alpha * 0.4))
+            ctx.setStrokeColor(Self.ringSecondaryColor.cg(ring.alpha * 0.4))
             ctx.setLineWidth(ring.width * 0.55)
             strokeArc(ctx, center: CGPoint(x: ring.x, y: ring.y), radius: ring.radius * 0.82,
                       from: .pi * 0.7, to: .pi * 1.3)
@@ -1306,10 +1463,10 @@ final class SonarRenderer: HudRenderer {
         // Emitter node.
         let sm = min(1, level * 2)
         let pulse = 0.5 + 0.5 * sin(t * 4)
-        ctx.setFillColor(HudColor("#45E8D0").cg(0.5 + sm * 0.5))
+        ctx.setFillColor(Self.ringPrimaryColor.cg(0.5 + sm * 0.5))
         let r = 2.2 + sm * 2.4 + pulse * 0.6
         ctx.fillEllipse(in: CGRect(x: ex - r, y: ey - r, width: r * 2, height: r * 2))
-        ctx.setStrokeColor(HudColor("#45E8D0").cg(0.16 + sm * 0.25))
+        ctx.setStrokeColor(Self.ringPrimaryColor.cg(0.16 + sm * 0.25))
         ctx.setLineWidth(1)
         let ringR = 5 + sm * 4
         ctx.strokeEllipse(in: CGRect(x: ex - ringR, y: ey - ringR, width: ringR * 2, height: ringR * 2))
@@ -1319,21 +1476,23 @@ final class SonarRenderer: HudRenderer {
 // MARK: - Shorthand (one live pen line, loops on syllables)
 
 final class ShorthandRenderer: HudRenderer {
+    private static let faded = HudColor("#4A4E86")
+    private static let mid = HudColor("#7B8AF5")
+    private static let fresh = HudColor("#6BE8F0")
+    private static let nibShadowColor = fresh.cg(0.9)
+    private static let nibColor = HudColor("#DCFAFC").cg(0.95)
     private struct Point {
         var x, y, width: CGFloat
     }
-    private var points: [Point] = []
+    private var points = HudHistoryBuffer<Point>()
     private var theta: CGFloat = 0
     private var smoothed: CGFloat = 0
     private var pitch: CGFloat = 0.5
     private var loopKick: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let faded = HudColor("#4A4E86")
-    private let mid = HudColor("#7B8AF5")
-    private let fresh = HudColor("#6BE8F0")
 
     func reset() {
-        points = []
+        points.removeAll()
         theta = 0
         smoothed = 0
         pitch = 0.5
@@ -1344,8 +1503,8 @@ final class ShorthandRenderer: HudRenderer {
     private func inkColor(at u: CGFloat) -> HudColor {
         // left (old) → faded, middle → periwinkle, right (fresh) → cyan
         u < 0.55
-            ? HudColor.lerp(faded, mid, u / 0.55)
-            : HudColor.lerp(mid, fresh, (u - 0.55) / 0.45)
+            ? HudColor.lerp(Self.faded, Self.mid, u / 0.55)
+            : HudColor.lerp(Self.mid, Self.fresh, (u - 0.55) / 0.45)
     }
 
     func render(in ctx: CGContext, bounds: CGRect, t: CGFloat, dt: CGFloat,
@@ -1362,17 +1521,17 @@ final class ShorthandRenderer: HudRenderer {
         let speed: CGFloat = 46
         let penX = bounds.width - 40
         let midY = bounds.height / 2
-        for i in points.indices { points[i].x -= speed * dt }
+        points.updateAll { $0.x -= speed * dt }
         let wander = sin(t * 0.8) * 6 + sin(t * 1.9) * 3.5
         theta += dt * (4 + smoothed * (16 + 64 * pitch) + loopKick * 40)
         let loopR = smoothed * bounds.height * (0.42 - 0.22 * pitch) * (1 + loopKick * 0.4)
-        points.insert(Point(
+        points.push(Point(
             x: penX + cos(theta) * loopR * 0.75,
             y: midY + wander + sin(theta) * loopR,
             width: 1 + smoothed * (1.4 + 2.6 * (1 - pitch))
-        ), at: 0)
-        while points.count > 540 || (points.last.map { $0.x < 14 } ?? false) {
-            points.removeLast()
+        ), maxCount: 540)
+        while let oldest = points.oldest, oldest.x < 14 {
+            points.dropOldest()
         }
 
         guard points.count > 2 else { return }
@@ -1390,10 +1549,10 @@ final class ShorthandRenderer: HudRenderer {
         }
 
         // Pen nib.
-        if let p0 = points.first {
+        if let p0 = points.newest {
             ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: 8, color: fresh.cg(0.9))
-            ctx.setFillColor(HudColor("#DCFAFC").cg(0.95))
+            ctx.setShadow(offset: .zero, blur: 8, color: Self.nibShadowColor)
+            ctx.setFillColor(Self.nibColor)
             let r = 1.8 + smoothed * 1.6
             ctx.fillEllipse(in: CGRect(x: p0.x - r, y: p0.y - r, width: r * 2, height: r * 2))
             ctx.restoreGState()
@@ -1404,22 +1563,36 @@ final class ShorthandRenderer: HudRenderer {
 // MARK: - Prism (voice as white light split into a spectrum)
 
 final class PrismRenderer: HudRenderer {
+    private static let colors6 = ["#FF6B6B", "#FFC46B", "#F2E86B", "#5EE889", "#5EA8FF", "#B57BFF"].map { HudColor($0) }
+    private static let beamColor = HudColor("#F8F5EE")
+    private static let prismStrokeColor = CGColor(gray: 1, alpha: 0.38)
+    private struct Bands {
+        var values: (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)
+        subscript(index: Int) -> CGFloat {
+            switch index {
+            case 0: return values.0
+            case 1: return values.1
+            case 2: return values.2
+            case 3: return values.3
+            case 4: return values.4
+            default: return values.5
+            }
+        }
+    }
     private let cols = 100
-    private var history: [[CGFloat]] = []
-    private let colors6 = ["#FF6B6B", "#FFC46B", "#F2E86B", "#5EE889", "#5EA8FF", "#B57BFF"].map { HudColor($0) }
+    private var history = HudHistoryBuffer<Bands>()
 
-    func reset() { history = [] }
+    func reset() { history.removeAll() }
 
     func render(in ctx: CGContext, bounds: CGRect, t: CGFloat, dt: CGFloat,
                 level: CGFloat, spectrum: [CGFloat]) {
-        var e: [CGFloat] = []
-        for i in 0..<6 {
+        func pair(_ i: Int) -> CGFloat {
             let a = i * 2 < spectrum.count ? spectrum[i * 2] : 0
             let b = i * 2 + 1 < spectrum.count ? spectrum[i * 2 + 1] : 0
-            e.append(min(1, (a + b) * 0.75))
+            return min(1, (a + b) * 0.75)
         }
-        history.insert(e, at: 0)
-        if history.count > cols { history.removeLast() }
+        history.push(Bands(values: (pair(0), pair(1), pair(2), pair(3), pair(4), pair(5))),
+                     maxCount: cols)
 
         let px = bounds.width - 56
         let py = bounds.height / 2
@@ -1428,7 +1601,7 @@ final class PrismRenderer: HudRenderer {
         let beamRect = CGRect(x: px + 9, y: py - (0.8 + level * 2.6) / 2,
                               width: bounds.width - 2 - (px + 9), height: 0.8 + level * 2.6)
         hudLinearGradient(ctx, from: CGPoint(x: bounds.width, y: 0), to: CGPoint(x: px + 9, y: 0),
-                          stops: [(0, HudColor("#F8F5EE").cg(0)), (1, HudColor("#F8F5EE").cg(0.22 + level * 0.7))],
+                          stops: [(0, Self.beamColor.cg(0)), (1, Self.beamColor.cg(0.22 + level * 0.7))],
                           clippedTo: CGPath(rect: beamRect, transform: nil))
 
         // Spectral ribbons drifting left.
@@ -1442,7 +1615,7 @@ final class PrismRenderer: HudRenderer {
         ctx.setLineCap(.round)
         for b in 0..<6 {
             let slope = ((CGFloat(b) - 2.5) / 2.5) * spread / span
-            let c = colors6[b]
+            let c = Self.colors6[b]
             for i in 0..<max(0, history.count - 1) {
                 let x1 = exitX - CGFloat(i) * colW
                 let x2 = exitX - CGFloat(i + 1) * colW
@@ -1470,7 +1643,7 @@ final class PrismRenderer: HudRenderer {
         ctx.addLine(to: CGPoint(x: px - 12, y: py + 11))
         ctx.addLine(to: CGPoint(x: px + 12, y: py + 11))
         ctx.closePath()
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.38))
+        ctx.setStrokeColor(Self.prismStrokeColor)
         ctx.setLineWidth(1)
         ctx.strokePath()
         // Glint on the entry face.
@@ -1484,6 +1657,10 @@ final class PrismRenderer: HudRenderer {
 // MARK: - Murmuration (a flock that startles at syllables)
 
 final class MurmurationRenderer: HudRenderer {
+    private static let birdColors: [CGColor] = {
+        let base = HudColor("#DEE2F0")
+        return (0..<5).map { base.cg(0.42 + CGFloat($0) * 0.09) }
+    }()
     private struct Bird {
         var x, y, vx, vy: CGFloat
     }
@@ -1503,6 +1680,7 @@ final class MurmurationRenderer: HudRenderer {
                 level: CGFloat, spectrum: [CGFloat]) {
         let count = 80
         if birds.isEmpty {
+            birds.reserveCapacity(count)
             for _ in 0..<count {
                 birds.append(Bird(
                     x: CGFloat.random(in: 0...bounds.width),
@@ -1572,7 +1750,7 @@ final class MurmurationRenderer: HudRenderer {
             let sp = max(0.001, (b.vx * b.vx + b.vy * b.vy).squareRoot())
             let ux = b.vx / sp, uy = b.vy / sp
             let len = 1.8 + min(2.4, sp * 0.012)
-            ctx.setStrokeColor(HudColor("#DEE2F0").cg(0.42 + CGFloat(i % 5) * 0.09))
+            ctx.setStrokeColor(Self.birdColors[i % 5])
             ctx.move(to: CGPoint(x: b.x - ux * len, y: b.y - uy * len))
             ctx.addLine(to: CGPoint(x: b.x + ux * len, y: b.y + uy * len))
             ctx.strokePath()
@@ -1583,8 +1761,20 @@ final class MurmurationRenderer: HudRenderer {
 // MARK: - Filament (a live arc between two copper terminals)
 
 final class FilamentRenderer: HudRenderer {
+    private static let arcGlowColor = HudColor("#6BB8FF")
+    private static let arcShadowColor = arcGlowColor.cg(0.8)
+    private static let arcCoreColor = HudColor("#F2F6FF")
+    private static let branchColor = HudColor("#A87BFF")
+    private static let terminalOuterColor = HudColor("#B87E45").cg(1)
+    private static let terminalInnerColor = HudColor("#E8A25E").cg(1)
+    private static let pulseGlowGradient = hudMakeGradient(stops: [
+        (0.0, HudColor("#F2F6FF").cg(0.95)),
+        (0.4, HudColor("#6BB8FF").cg(0.5)),
+        (1.0, HudColor("#6BB8FF").cg(0)),
+    ])
     private let segments = 64
     private var offsets: [CGFloat]
+    private var displacementScratch: [CGFloat]
     private struct Branch {
         var index: Int
         var dy, life, age: CGFloat
@@ -1600,6 +1790,7 @@ final class FilamentRenderer: HudRenderer {
 
     init() {
         offsets = [CGFloat](repeating: 0, count: segments + 1)
+        displacementScratch = [CGFloat](repeating: 0, count: segments + 1)
     }
 
     func reset() {
@@ -1611,20 +1802,19 @@ final class FilamentRenderer: HudRenderer {
         voice.reset()
     }
 
-    private func displace(amplitude: CGFloat) -> [CGFloat] {
-        var tmp = [CGFloat](repeating: 0, count: segments + 1)
+    private func displace(amplitude: CGFloat) {
+        for i in 0...segments { displacementScratch[i] = 0 }
         var step = segments
         var amp = amplitude
         while step > 1 {
             var i = step / 2
             while i < segments {
-                tmp[i] = (tmp[i - step / 2] + tmp[i + step / 2]) / 2 + CGFloat.random(in: -0.5...0.5) * amp
+                displacementScratch[i] = (displacementScratch[i - step / 2] + displacementScratch[i + step / 2]) / 2 + CGFloat.random(in: -0.5...0.5) * amp
                 i += step
             }
             step /= 2
             amp *= 0.55
         }
-        return tmp
     }
 
     func render(in ctx: CGContext, bounds: CGRect, t: CGFloat, dt: CGFloat,
@@ -1634,9 +1824,9 @@ final class FilamentRenderer: HudRenderer {
         // Arc jaggedness is voice energy: overall level plus an extra bite
         // from sibilant high-band hiss. (The midpoint displacement inside
         // stays random — that's the arc's texture, its amplitude is not.)
-        let target = displace(amplitude: 2 + smoothed * 11 + min(1, voice.high * 0.4) * 5)
+        displace(amplitude: 2 + smoothed * 11 + min(1, voice.high * 0.4) * 5)
         for i in 0...segments {
-            offsets[i] = offsets[i] * 0.45 + target[i] * 0.55
+            offsets[i] = offsets[i] * 0.45 + displacementScratch[i] * 0.55
         }
         let x0: CGFloat = 30
         let x1 = bounds.width - 30
@@ -1669,26 +1859,27 @@ final class FilamentRenderer: HudRenderer {
 
         // Glow pass, then core.
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 10 + smoothed * 8, color: HudColor("#6BB8FF").cg(0.8))
-        ctx.setStrokeColor(HudColor("#6BB8FF").cg(0.3 + smoothed * 0.4))
+        ctx.setShadow(offset: .zero, blur: 10 + smoothed * 8, color: Self.arcShadowColor)
+        ctx.setStrokeColor(Self.arcGlowColor.cg(0.3 + smoothed * 0.4))
         ctx.setLineWidth(2.6)
         ctx.setLineJoin(.round)
         traceArc()
         ctx.strokePath()
         ctx.restoreGState()
-        ctx.setStrokeColor(HudColor("#F2F6FF").cg(0.55 + smoothed * 0.45))
+        ctx.setStrokeColor(Self.arcCoreColor.cg(0.55 + smoothed * 0.45))
         ctx.setLineWidth(1.2)
         traceArc()
         ctx.strokePath()
 
         // Short-lived forks.
         var liveBranches: [Branch] = []
+        liveBranches.reserveCapacity(branches.count)
         for var branch in branches {
             branch.age += dt
             if branch.age > branch.life { continue }
             let a = 1 - branch.age / branch.life
             let p0 = point(branch.index)
-            ctx.setStrokeColor(HudColor("#A87BFF").cg(0.7 * a))
+            ctx.setStrokeColor(Self.branchColor.cg(0.7 * a))
             ctx.setLineWidth(1)
             ctx.move(to: p0)
             ctx.addLine(to: CGPoint(x: p0.x - 7, y: p0.y + branch.dy * 0.55))
@@ -1700,24 +1891,23 @@ final class FilamentRenderer: HudRenderer {
 
         // Pulses travel right-to-left along the arc.
         var livePulses: [Pulse] = []
+        livePulses.reserveCapacity(pulses.count)
         for var pulse in pulses {
             pulse.u -= pulse.speed * dt
             if pulse.u <= 0 { continue }
             let pp = point(Int((pulse.u * CGFloat(segments)).rounded()))
-            hudRadialGlow(ctx, center: pp, radius: 8, stops: [
-                (0.0, HudColor("#F2F6FF").cg(0.95)),
-                (0.4, HudColor("#6BB8FF").cg(0.5)),
-                (1.0, HudColor("#6BB8FF").cg(0)),
-            ])
+            if let pulseGlowGradient = Self.pulseGlowGradient {
+                hudRadialGlow(ctx, center: pp, radius: 8, gradient: pulseGlowGradient)
+            }
             livePulses.append(pulse)
         }
         pulses = livePulses
 
         // Copper terminals.
         for tx in [x0 - 7, x1 + 7] {
-            ctx.setFillColor(HudColor("#B87E45").cg(1))
+            ctx.setFillColor(Self.terminalOuterColor)
             ctx.fillEllipse(in: CGRect(x: tx - 4.4, y: midY - 4.4, width: 8.8, height: 8.8))
-            ctx.setFillColor(HudColor("#E8A25E").cg(1))
+            ctx.setFillColor(Self.terminalInnerColor)
             ctx.fillEllipse(in: CGRect(x: tx - 3.4, y: midY - 3.4, width: 5.2, height: 5.2))
         }
     }
@@ -1726,21 +1916,26 @@ final class FilamentRenderer: HudRenderer {
 // MARK: - Bloom (a vine that leafs and blossoms as you speak)
 
 final class BloomRenderer: HudRenderer {
+    private static let petals = ["#FF8A7A", "#FFB3C7", "#C89BF2"].map { HudColor($0) }
+    private static let stemOld = HudColor("#4FBF7A")
+    private static let stemFresh = HudColor("#7ADB8F")
+    private static let petalCenter = HudColor("#FFD37A")
+    private static let budShadowColor = stemFresh.cg(0.9)
+    private static let budFillColor = HudColor("#BEF0BE").cg(0.95)
     private struct Sprout {
         var x, y, size, born, grow: CGFloat // grow = seconds to unfurl
         var side: CGFloat
         var flower: Bool
         var color: HudColor
     }
-    private var stem: [CGPoint] = []
+    private var stem = HudHistoryBuffer<CGPoint>()
     private var sprouts: [Sprout] = []
     private var side: CGFloat = 1
     private var smoothed: CGFloat = 0
     private var voice = VoiceFeatures()
-    private let petals = ["#FF8A7A", "#FFB3C7", "#C89BF2"].map { HudColor($0) }
 
     func reset() {
-        stem = []
+        stem.removeAll()
         sprouts = []
         side = 1
         smoothed = 0
@@ -1759,14 +1954,13 @@ final class BloomRenderer: HudRenderer {
         let speed: CGFloat = 34
         let penX = bounds.width - 34
         let midY = bounds.height * 0.60
-        for i in stem.indices { stem[i].x -= speed * dt }
+        stem.updateAll { $0.x -= speed * dt }
         for i in sprouts.indices { sprouts[i].x -= speed * dt }
-        while stem.last.map({ $0.x < 16 }) ?? false { stem.removeLast() }
+        while let oldest = stem.oldest, oldest.x < 16 { stem.dropOldest() }
         sprouts.removeAll { $0.x < 18 }
 
         let tipY = midY + sin(t * 0.9) * 5 + sin(t * 2.1) * 2.5
-        stem.insert(CGPoint(x: penX, y: tipY), at: 0)
-        if stem.count > 560 { stem.removeLast() }
+        stem.push(CGPoint(x: penX, y: tipY), maxCount: 560)
 
         voice.update(t: t, dt: dt, level: level, spectrum: spectrum)
         if voice.onset {
@@ -1781,7 +1975,7 @@ final class BloomRenderer: HudRenderer {
                 grow: 0.62 - 0.34 * s,
                 side: side,
                 flower: level > 0.62,
-                color: petals[max(0, min(2, Int(voice.centroid * 3)))]
+                color: Self.petals[max(0, min(2, Int(voice.centroid * 3)))]
             ))
         }
 
@@ -1795,7 +1989,7 @@ final class BloomRenderer: HudRenderer {
             for i in 1..<stem.count {
                 let a = stem[i - 1], b = stem[i]
                 let u = b.x / bounds.width
-                let color = HudColor.lerp(HudColor("#4FBF7A"), HudColor("#7ADB8F"), u)
+                let color = HudColor.lerp(Self.stemOld, Self.stemFresh, u)
                 ctx.setStrokeColor(color.cg(0.35 + 0.65 * u))
                 ctx.move(to: CGPoint(x: a.x, y: a.y + sway(a.x)))
                 ctx.addLine(to: CGPoint(x: b.x, y: b.y + sway(b.x)))
@@ -1813,7 +2007,7 @@ final class BloomRenderer: HudRenderer {
             if !sprout.flower {
                 ctx.rotate(by: sprout.side * 0.95 + sin(t * 1.5 + sprout.x * 0.1) * 0.08)
                 let len = (5.5 + sprout.size * 5) * k
-                ctx.setFillColor(HudColor("#7ADB8F").cg(0.85 * alpha))
+                ctx.setFillColor(Self.stemFresh.cg(0.85 * alpha))
                 ctx.saveGState()
                 ctx.translateBy(x: 0, y: -len * 0.6)
                 ctx.fillEllipse(in: CGRect(x: -len * 0.38, y: -len * 0.62, width: len * 0.76, height: len * 1.24))
@@ -1829,7 +2023,7 @@ final class BloomRenderer: HudRenderer {
                     ctx.fillEllipse(in: CGRect(x: -R * 0.62, y: -R * 0.42, width: R * 1.24, height: R * 0.84))
                     ctx.restoreGState()
                 }
-                ctx.setFillColor(HudColor("#FFD37A").cg(0.95 * alpha))
+                ctx.setFillColor(Self.petalCenter.cg(0.95 * alpha))
                 let cr = R * 0.32
                 ctx.fillEllipse(in: CGRect(x: -cr, y: -R * 0.5 - cr, width: cr * 2, height: cr * 2))
             }
@@ -1839,8 +2033,8 @@ final class BloomRenderer: HudRenderer {
         // The growing tip: a bud that pulses with the mic.
         let bud = 2 + smoothed * 4 + sin(t * 3) * 0.4
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 7 + smoothed * 9, color: HudColor("#7ADB8F").cg(0.9))
-        ctx.setFillColor(HudColor("#BEF0BE").cg(0.95))
+        ctx.setShadow(offset: .zero, blur: 7 + smoothed * 9, color: Self.budShadowColor)
+        ctx.setFillColor(Self.budFillColor)
         let by = tipY + sway(penX)
         ctx.fillEllipse(in: CGRect(x: penX - bud, y: by - bud, width: bud * 2, height: bud * 2))
         ctx.restoreGState()
@@ -1850,6 +2044,21 @@ final class BloomRenderer: HudRenderer {
 // MARK: - Pianola (syllables punched into a player-piano roll)
 
 final class PianolaRenderer: HudRenderer {
+    private static let tapeGradient = hudMakeGradient(stops: [
+        (0, HudColor("#EAE0C6").cg(1)),
+        (0.5, HudColor("#F2E8CF").cg(1)),
+        (1, HudColor("#E5DBC0").cg(1)),
+    ])
+    private static let trackerBarGradient = hudMakeGradient(stops: [
+        (0, HudColor("#E8BC66").cg(1)),
+        (0.5, HudColor("#D9A84E").cg(1)),
+        (1, HudColor("#A8783A").cg(1)),
+    ])
+    private static let perforationColor = HudColor("#26211A").cg(0.35)
+    private static let laneColor = HudColor("#26211A").cg(0.12)
+    private static let holeFillColor = HudColor("#26211A").cg(1)
+    private static let holeHighlightColor = HudColor("#FFFCF0").cg(0.5)
+    private static let activeNibColor = HudColor("#C24545").cg(0.9)
     private final class Hole {
         var x: CGFloat
         var length: CGFloat
@@ -1898,9 +2107,11 @@ final class PianolaRenderer: HudRenderer {
         // Paper roll.
         let tape = CGPath(roundedRect: CGRect(x: pad, y: pad, width: bounds.width - pad * 2, height: bounds.height - pad * 2),
                           cornerWidth: 7, cornerHeight: 7, transform: nil)
-        hudLinearGradient(ctx, from: CGPoint(x: 0, y: pad), to: CGPoint(x: 0, y: bounds.height - pad),
-                          stops: [(0, HudColor("#EAE0C6").cg(1)), (0.5, HudColor("#F2E8CF").cg(1)), (1, HudColor("#E5DBC0").cg(1))],
-                          clippedTo: tape)
+        if let tapeGradient = Self.tapeGradient {
+            hudLinearGradient(ctx, from: CGPoint(x: 0, y: pad), to: CGPoint(x: 0, y: bounds.height - pad),
+                              gradient: tapeGradient,
+                              clippedTo: tape)
+        }
 
         ctx.saveGState()
         ctx.addPath(tape)
@@ -1908,7 +2119,7 @@ final class PianolaRenderer: HudRenderer {
 
         // Feed perforations scrolling with the roll.
         let offX = (t * speed).truncatingRemainder(dividingBy: 11)
-        ctx.setFillColor(HudColor("#26211A").cg(0.35))
+        ctx.setFillColor(Self.perforationColor)
         var gx = bounds.width
         while gx > 0 {
             ctx.fillEllipse(in: CGRect(x: gx - offX - 1.15, y: pad + 4.4 - 1.15, width: 2.3, height: 2.3))
@@ -1919,7 +2130,7 @@ final class PianolaRenderer: HudRenderer {
         // Note lanes.
         let top = pad + 9.5
         let bottom = bounds.height - pad - 9.5
-        ctx.setStrokeColor(HudColor("#26211A").cg(0.12))
+        ctx.setStrokeColor(Self.laneColor)
         ctx.setLineWidth(1)
         for lane in 0..<lanes {
             let ly = bottom - (bottom - top) * CGFloat(lane) / CGFloat(lanes - 1)
@@ -1934,13 +2145,13 @@ final class PianolaRenderer: HudRenderer {
             let x = max(pad + 2, hole.x)
             let length = min(hole.length, hole.x + hole.length - (pad + 2))
             if length < 0.5 { continue }
-            ctx.setFillColor(HudColor("#26211A").cg(1))
+            ctx.setFillColor(Self.holeFillColor)
             let slot = CGPath(roundedRect: CGRect(x: x, y: y - hole.width / 2, width: length, height: hole.width),
                               cornerWidth: hole.width / 2, cornerHeight: hole.width / 2, transform: nil)
             ctx.addPath(slot)
             ctx.fillPath()
             // Paper edge catches the light below the cut.
-            ctx.setStrokeColor(HudColor("#FFFCF0").cg(0.5))
+            ctx.setStrokeColor(Self.holeHighlightColor)
             ctx.setLineWidth(0.8)
             ctx.move(to: CGPoint(x: x + 1, y: y + hole.width / 2 + 0.6))
             ctx.addLine(to: CGPoint(x: x + length - 1, y: y + hole.width / 2 + 0.6))
@@ -1949,14 +2160,16 @@ final class PianolaRenderer: HudRenderer {
 
         // Brass tracker bar.
         let barRect = CGRect(x: punchX + 4, y: pad + 2, width: 6, height: bounds.height - pad * 2 - 4)
-        hudLinearGradient(ctx, from: CGPoint(x: barRect.minX, y: 0), to: CGPoint(x: barRect.maxX, y: 0),
-                          stops: [(0, HudColor("#E8BC66").cg(1)), (0.5, HudColor("#D9A84E").cg(1)), (1, HudColor("#A8783A").cg(1))],
-                          clippedTo: CGPath(roundedRect: barRect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+        if let trackerBarGradient = Self.trackerBarGradient {
+            hudLinearGradient(ctx, from: CGPoint(x: barRect.minX, y: 0), to: CGPoint(x: barRect.maxX, y: 0),
+                              gradient: trackerBarGradient,
+                              clippedTo: CGPath(roundedRect: barRect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+        }
 
         // Punch nib flash on the active lane.
         if let hole = active {
             let ay = bottom - (bottom - top) * CGFloat(hole.lane) / CGFloat(lanes - 1)
-            ctx.setFillColor(HudColor("#C24545").cg(0.9))
+            ctx.setFillColor(Self.activeNibColor)
             ctx.fillEllipse(in: CGRect(x: punchX + 7 - 2.2, y: ay - 2.2, width: 4.4, height: 4.4))
         }
         ctx.restoreGState()

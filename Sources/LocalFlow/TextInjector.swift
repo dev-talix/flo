@@ -3,11 +3,14 @@ import Carbon.HIToolbox
 
 /// Inserts text into whatever app has focus.
 ///
-/// Default strategy (per plan): put the text on the clipboard, synthesize
-/// Cmd+V, then restore the previous clipboard contents. Falls back to
-/// synthesized unicode keystrokes when Secure Input is active (password
-/// fields block synthesized paste but sometimes accept typed events — and
-/// we must never leave dictated text on the clipboard in that case).
+/// Strategy:
+/// - When Secure Input is active (password fields), avoid the clipboard and
+///   Accessibility entirely and type synthesized unicode keystrokes instead.
+/// - Otherwise, when no prior pasteboard read is pending, attempt direct
+///   Accessibility insertion (`AXSelectedText`) on native editable text controls
+///   so the user's clipboard and restore window are untouched.
+/// - Otherwise, fall back to snapshotting the clipboard (bounded to a safety
+///   ceiling), promising the text, synthesizing Cmd+V, and restoring the snapshot.
 @MainActor
 enum TextInjector {
     enum InjectionResult: Equatable {
@@ -87,6 +90,7 @@ enum TextInjector {
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         schedule: @escaping Scheduler = { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
         typeText: (@MainActor (String, @escaping (Bool) -> Void) -> Void)? = nil,
+        directInsert: (@MainActor (String, CommandTarget?) -> Bool)? = nil,
         onReadyForNext: (() -> Void)? = nil,
         onDispatch: (() -> Void)? = nil,
         completion: ((InjectionResult) -> Void)? = nil
@@ -117,6 +121,34 @@ enum TextInjector {
                 typeString(text, trace: trace, onDispatch: onDispatch, completion: finished)
             }
             return
+        }
+
+        // Direct Accessibility insertion bypasses clipboard snapshotting, Cmd+V,
+        // and the restore window on native editable text controls. Skip live AX
+        // when tests supply an in-memory clipboard without `directInsert`.
+        if !isAwaitingPasteboardRead && (directInsert != nil || pasteboard is NSPasteboard) {
+            if let target, !validateTarget(target) {
+                completion?(.targetChanged)
+                onReadyForNext?()
+                return
+            }
+            let inserted: Bool
+            if let directInsert {
+                inserted = directInsert(text, target)
+            } else {
+                inserted = tryDirectAccessibilityInsert(
+                    text,
+                    target: target,
+                    isSecureInputEnabled: isSecureInputEnabled
+                )
+            }
+            if inserted {
+                trace?.record(.accessibilityDispatched, status: .success)
+                onDispatch?()
+                completion?(.dispatched)
+                onReadyForNext?()
+                return
+            }
         }
 
         // Two dictations can land within one restore window (recording while
@@ -282,6 +314,14 @@ enum TextInjector {
     }
 
     typealias SelectionAttributeReader = @MainActor (AXUIElement, CFString) -> (AXError, CFTypeRef?)
+    typealias AttributeSettableReader = @MainActor (AXUIElement, CFString) -> (AXError, Bool)
+    typealias AttributeWriter = @MainActor (AXUIElement, CFString, CFTypeRef) -> AXError
+
+    static let directInsertableRoles: Set<String> = [
+        kAXTextFieldRole,
+        kAXTextAreaRole,
+        kAXComboBoxRole,
+    ]
 
     private static func frontmostAccessibilityApplication() -> AXUIElement? {
         NSWorkspace.shared.frontmostApplication.map { AXUIElementCreateApplication($0.processIdentifier) }
@@ -291,6 +331,91 @@ enum TextInjector {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute, &value)
         return (error, value)
+    }
+
+    private static func attributeIsSettable(_ element: AXUIElement, _ attribute: CFString) -> (AXError, Bool) {
+        var settable = DarwinBoolean(false)
+        let error = AXUIElementIsAttributeSettable(element, attribute, &settable)
+        return (error, settable.boolValue)
+    }
+
+    /// Pure eligibility check for direct Accessibility insertion.
+    /// Only native editable text controls that are not secure password fields
+    /// and report `AXSelectedText` as settable qualify.
+    static func supportsDirectAccessibilityInsert(
+        role: String?,
+        subrole: String?,
+        isSelectedTextSettable: Bool
+    ) -> Bool {
+        guard let role, directInsertableRoles.contains(role) else { return false }
+        if subrole == kAXSecureTextFieldSubrole { return false }
+        return isSelectedTextSettable
+    }
+
+    /// Attempts to insert or replace the current selection directly via
+    /// Accessibility (`kAXSelectedTextAttribute`), bypassing the clipboard.
+    /// When `target` is provided, callers must validate it before invoking this.
+    static func tryDirectAccessibilityInsert(
+        _ text: String,
+        target: CommandTarget? = nil,
+        isSecureInputEnabled: () -> Bool = { IsSecureEventInputEnabled() },
+        focusedApplication: @MainActor () -> AXUIElement? = frontmostAccessibilityApplication,
+        readAttribute: SelectionAttributeReader = selectionAttribute,
+        isAttributeSettable: AttributeSettableReader = attributeIsSettable,
+        writeAttribute: AttributeWriter = { AXUIElementSetAttributeValue($0, $1, $2) }
+    ) -> Bool {
+        guard !text.isEmpty, !isAwaitingPasteboardRead, !isSecureInputEnabled() else {
+            return false
+        }
+
+        let element: AXUIElement
+        if let target {
+            element = target.element
+        } else {
+            guard let appElement = focusedApplication() else { return false }
+            let (focusError, focus) = readAttribute(appElement, kAXFocusedUIElementAttribute as CFString)
+            guard focusError == .success, let focus,
+                  CFGetTypeID(focus) == AXUIElementGetTypeID() else {
+                return false
+            }
+            element = focus as! AXUIElement
+        }
+
+        let (roleError, roleValue) = readAttribute(element, kAXRoleAttribute as CFString)
+        guard roleError == .success, let role = roleValue as? String,
+              directInsertableRoles.contains(role) else {
+            return false
+        }
+
+        let (subroleError, subroleValue) = readAttribute(element, kAXSubroleAttribute as CFString)
+        let subrole: String?
+        if subroleError == .success {
+            if let value = subroleValue {
+                guard let stringValue = value as? String else { return false }
+                subrole = stringValue
+            } else {
+                subrole = nil
+            }
+        } else if subroleError == .noValue || subroleError == .attributeUnsupported {
+            subrole = nil
+        } else {
+            return false
+        }
+
+        guard supportsDirectAccessibilityInsert(role: role, subrole: subrole, isSelectedTextSettable: true) else {
+            return false
+        }
+
+        let (settableError, isSettable) = isAttributeSettable(element, kAXSelectedTextAttribute as CFString)
+        guard settableError == .success,
+              supportsDirectAccessibilityInsert(role: role, subrole: subrole, isSelectedTextSettable: isSettable) else {
+            return false
+        }
+
+        // Re-check right before writing in case state changed during AX IPC.
+        guard !isAwaitingPasteboardRead, !isSecureInputEnabled() else { return false }
+
+        return writeAttribute(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success
     }
 
     /// Electron builds its text accessibility tree asynchronously. Start it
@@ -560,19 +685,46 @@ protocol InjectionClipboard: AnyObject {
 }
 
 extension NSPasteboard: InjectionClipboard {
-    func snapshotItems() -> [NSPasteboardItem] {
-        (pasteboardItems ?? []).map { item in
+    /// Safety ceiling for synchronous clipboard snapshotting on MainActor.
+    /// Clipboards larger than this (e.g. gigantic lazy images or design blobs)
+    /// are skipped rather than stalling paste dispatch or exhausting memory.
+    static let maxSnapshotBytes = 25 * 1024 * 1024
+
+    /// Copies pasteboard item representations up to `maxBytes` total payload.
+    /// Stops reading immediately and returns `nil` if the cumulative byte count
+    /// exceeds `maxBytes`.
+    static func boundedSnapshotItems(
+        from items: [NSPasteboardItem],
+        maxBytes: Int = maxSnapshotBytes,
+        readData: (NSPasteboardItem, NSPasteboard.PasteboardType) -> Data? = { $0.data(forType: $1) }
+    ) -> [NSPasteboardItem]? {
+        guard maxBytes >= 0 else { return nil }
+        var totalBytes = 0
+        var copies: [NSPasteboardItem] = []
+        copies.reserveCapacity(items.count)
+
+        for item in items {
             let copy = NSPasteboardItem()
             for type in item.types {
-                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+                guard let data = readData(item, type) else { continue }
+                guard data.count <= maxBytes - totalBytes else { return nil }
+                totalBytes += data.count
+                copy.setData(data, forType: type)
             }
-            return copy
+            copies.append(copy)
         }
+        return copies
+    }
+
+    func snapshotItems() -> [NSPasteboardItem] {
+        Self.boundedSnapshotItems(from: pasteboardItems ?? []) ?? []
     }
 
     func replaceItems(_ items: [NSPasteboardItem]) {
         clearContents()
-        writeObjects(items)
+        if !items.isEmpty {
+            writeObjects(items)
+        }
     }
 
     func promise(_ receipt: PasteReceipt) {
