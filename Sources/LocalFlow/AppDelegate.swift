@@ -161,6 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var micMenuItem: NSMenuItem!
     private var settingsModel: SettingsModel!
     private var settingsController: SettingsPanelController!
+    private var onboardingController: OnboardingWindowController?
+    private var modelReadiness: ModelReadiness = .loading
 
     // Safety nets: a paste can fail (secure input quirks, slow app) and a
     // transcription can error — neither should ever lose the user's words.
@@ -331,7 +333,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DiagLog.startSession { DictationDiagnosticStore.shared.startMaintenance() }
         buildSettings()
         buildStatusItem()
-        requestPermissions()
+        if NSClassFromString("XCTestCase") == nil {
+            let hasMicrophonePermission = OnboardingModel.currentMicrophoneStatus() == .authorized
+            let hasAccessibilityPermission = OnboardingModel.isAccessibilityGranted()
+            let loginItemWasSetUp = Settings.loginItemSetupDone
+            if OnboardingLaunchPolicy.shouldMarkCompletedSilently(
+                onboardingCompleted: Settings.onboardingCompleted,
+                loginItemSetupDone: loginItemWasSetUp,
+                hasMicrophonePermission: hasMicrophonePermission,
+                hasAccessibilityPermission: hasAccessibilityPermission
+            ) {
+                Settings.onboardingCompleted = true
+            }
+            if OnboardingLaunchPolicy.shouldPresentOnLaunch(
+                onboardingCompleted: Settings.onboardingCompleted,
+                loginItemSetupDone: loginItemWasSetUp,
+                hasMicrophonePermission: hasMicrophonePermission,
+                hasAccessibilityPermission: hasAccessibilityPermission
+            ) {
+                openOnboarding()
+            } else {
+                requestPermissions()
+            }
+        }
         loadModel()
         startHotkey()
         // Command mode's hotkey gate needs Ollama reachability even when
@@ -371,9 +395,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             effects: .init(
                 applyHotkey: { [weak self] key in
                     self?.hotkey.key = key
+                    self?.onboardingController?.updateHotkeyLabel(key.label)
                     self?.refreshStatusUI()
                 },
-                reloadWhisperModel: { [weak self] model in self?.loadModel(model) },
+                reloadWhisperModel: { [weak self] model in
+                    self?.onboardingController?.syncModelSelection(model)
+                    self?.loadModel(model)
+                },
                 selectMicrophone: { [weak self] uid in self?.recorder.selectDevice(uid) },
                 applyAutomaticUpdates: { [weak self] enabled in self?.updates.applyAutomaticPreference(enabled) },
                 applyCommandHotkey: { [weak self] key in
@@ -580,6 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modelLoadGeneration += 1
         let generation = modelLoadGeneration
         beginModelPreparation()
+        updateModelReadiness(.loading)
         // A model switch mid-recording must not repaint the recording UI.
         if !isRecording { state = .loadingModel }
         let cleanupModel = Settings.ollamaModel
@@ -612,6 +641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.modelRetryDelay = 5
                         self.modelLoaded = true
                         self.endModelPreparation()
+                        self.updateModelReadiness(.ready)
                         self.recomputeReadyState()
                         self.refreshStatusUI()
                     },
@@ -637,12 +667,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // No recomputeReadyState() here — it would flip straight
                     // back to .idle and the banner would never appear.
                     modelLoaded = true
+                    updateModelReadiness(.failed("Couldn't load \(model): \(error.localizedDescription)"))
                     state = .failed(UserFacingIssue(
                         summary: "Couldn't switch speech model",
                         details: "Couldn't load \(model): \(error.localizedDescription) "
                             + "The previous model is still active, and Flo will retry."
                     ))
                 } else {
+                    updateModelReadiness(.failed(error.localizedDescription))
                     state = .failed(UserFacingIssue(
                         summary: "Couldn't load speech model",
                         details: "\(error.localizedDescription) Flo will retry."
@@ -1365,6 +1397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Everything configurable lives in the settings window.
         addMenuItem(to: menu, title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        addMenuItem(to: menu, title: "Setup Guide…", action: #selector(openOnboarding))
 
         // Kept in the menu (not just Settings): it's the recovery path the
         // hotkey-failure banner points at.
@@ -1484,6 +1517,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsController.show()
     }
 
+    @objc private func openOnboarding() {
+        makeOnboardingController().show()
+    }
+
+    private func makeOnboardingController() -> OnboardingWindowController {
+        if let existing = onboardingController {
+            existing.syncModelSelection(settingsModel.whisperModel)
+            existing.updateModelStatus(modelReadiness)
+            existing.updateHotkeyLabel(settingsModel.hotkey.label)
+            return existing
+        }
+        let controller = OnboardingWindowController(
+            selectedModelID: settingsModel.whisperModel,
+            modelStatus: modelReadiness,
+            hotkeyLabel: settingsModel.hotkey.label,
+            onSelectModel: { [weak self] modelID in
+                guard let self else { return }
+                self.settingsModel.apply(.whisperModel(modelID))
+                self.onboardingController?.syncModelSelection(self.settingsModel.whisperModel)
+            },
+            onComplete: {
+                Settings.onboardingCompleted = true
+            }
+        )
+        onboardingController = controller
+        return controller
+    }
+
+    private func updateModelReadiness(_ readiness: ModelReadiness) {
+        modelReadiness = readiness
+        onboardingController?.updateModelStatus(readiness)
+    }
+
     @objc private func retryFailedDictation() {
         guard !retryingDictations, modelPreparationStartedAt == nil else { return }
         retryingDictations = true
@@ -1495,6 +1561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let model = Settings.whisperModel
                 modelLoaded = false
                 beginModelPreparation()
+                updateModelReadiness(.loading)
                 state = .loadingModel
                 do {
                     try await StartupModelSequence.run(
@@ -1506,10 +1573,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard loaded else { throw Transcriber.TranscriberError.notLoaded }
                     modelLoaded = true
                     endModelPreparation()
+                    updateModelReadiness(.ready)
                     recomputeReadyState()
                 } catch {
                     guard generation == modelLoadGeneration else { return }
                     endModelPreparation()
+                    updateModelReadiness(.failed(error.localizedDescription))
                     state = .failed(UserFacingIssue(
                         summary: "Couldn't retry dictation",
                         details: "\(error.localizedDescription) The audio is still kept in memory. Try Retry Dictation again before quitting."
@@ -1600,8 +1669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openAccessibilitySettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-        NSWorkspace.shared.open(url)
+        OnboardingModel.openSystemAccessibilitySettings()
     }
 
     // Quick-action selections name the menu as their source while sharing
