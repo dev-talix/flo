@@ -143,7 +143,7 @@ enum DictationReplay {
             snippets: Settings.snippets,
             literalFormatting: Settings.literalFormatting,
             ollamaModel: options.ollamaModel,
-            incrementalCadence: .forModel(options.whisperModel)
+            incrementalCadence: .forModel(options.whisperModel, liveTranscript: Settings.liveTranscript)
         )
 
         // Structured prewarm tasks finish before the final log flush, including
@@ -224,25 +224,27 @@ enum DictationReplay {
     ) async throws {
         let started = DispatchTime.now().uptimeNanoseconds
         let totalDuration = Double(samples.count) / AudioRecorder.sampleRate
-        var tick = cadence.firstSnapshotSeconds
-        while tick < totalDuration {
-            let target = started + UInt64(tick * 1_000_000_000)
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now < target {
-                try await Task.sleep(nanoseconds: target - now)
+        if cadence.hasRecordingSnapshots {
+            var tick = cadence.firstSnapshotSeconds
+            while tick < totalDuration {
+                let target = started + UInt64(tick * 1_000_000_000)
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now < target {
+                    try await Task.sleep(nanoseconds: target - now)
+                }
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
+                guard elapsed < totalDuration else { break }
+                let available = min(samples.count, Int(elapsed * AudioRecorder.sampleRate))
+                if let selectRange = pipeline.incrementalSnapshotRange(generation: generation) {
+                    let range = selectRange(available)
+                    pipeline.processIncrementalSnapshot(
+                        generation: generation, samples: Array(samples[range]), sampleOffset: range.lowerBound
+                    )
+                }
+                // Live capture schedules the next tick from the actual callback,
+                // not the original deadline. Do not catch up with extra passes.
+                tick = elapsed + cadence.snapshotSeconds
             }
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
-            guard elapsed < totalDuration else { break }
-            let available = min(samples.count, Int(elapsed * AudioRecorder.sampleRate))
-            if let selectRange = pipeline.incrementalSnapshotRange(generation: generation) {
-                let range = selectRange(available)
-                pipeline.processIncrementalSnapshot(
-                    generation: generation, samples: Array(samples[range]), sampleOffset: range.lowerBound
-                )
-            }
-            // Live capture schedules the next tick from the actual callback,
-            // not the original deadline. Do not catch up with extra passes.
-            tick = elapsed + cadence.snapshotSeconds
         }
 
         let target = started + UInt64(totalDuration * 1_000_000_000)

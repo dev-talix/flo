@@ -882,7 +882,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeDictationGeneration = generation
         hudDictationGeneration = (dictation: generation, hud: recordingGeneration)
         let cadence = context.incrementalCadence
-        scheduleIncrementalTick(generation: generation, recordingID: recordingID, cadence: cadence, after: cadence.firstSnapshotSeconds)
+        if cadence.hasRecordingSnapshots {
+            scheduleIncrementalTick(generation: generation, recordingID: recordingID, cadence: cadence, after: cadence.firstSnapshotSeconds)
+        }
     }
 
     private func scheduleIncrementalTick(generation: Int, recordingID: UUID, cadence: IncrementalCadence, after delay: TimeInterval) {
