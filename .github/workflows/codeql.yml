@@ -10,6 +10,7 @@ on:
     paths:
       - "Sources/**"
       - "Package.swift"
+      - "Package@swift-6.2.swift"
       - "Package.resolved"
       - ".github/workflows/codeql.yml"
   pull_request:
@@ -20,6 +21,7 @@ on:
     paths:
       - "Sources/**"
       - "Package.swift"
+      - "Package@swift-6.2.swift"
       - ".github/workflows/codeql.yml"
   schedule:
     # Weekly, so newly published queries reach existing code without a push.
@@ -73,13 +75,16 @@ jobs:
           # This namespace contains dependency builds only. Never restore the
           # old full-app cache, which could hide unchanged files from CodeQL.
           # v2: the rename to flo moved the checkout path. v3: pinned triple.
-          key: ${{ runner.os }}-${{ runner.arch }}-codeql-deps-v3-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-codeql-deps-v3-${{ steps.toolchain.outputs.fingerprint }}-
+          # v4: Swift 6.2 ASR-only FluidAudio traits.
+          key: ${{ runner.os }}-${{ runner.arch }}-codeql-deps-v4-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-codeql-deps-v4-${{ steps.toolchain.outputs.fingerprint }}-
 
       - name: Resolve SwiftPM dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
         run: swift package resolve
 
       - name: Build SwiftPM dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
         run: |
           swift build --triple "$SWIFT_TRIPLE" --target WhisperKit
           swift build --triple "$SWIFT_TRIPLE" --target FluidAudio

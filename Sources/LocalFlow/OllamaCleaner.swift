@@ -24,15 +24,9 @@ final class OllamaClient: @unchecked Sendable {
         let promptEvalCount: Double?
         let evalCount: Double?
 
-        enum CodingKeys: String, CodingKey {
-            case response
-            case doneReason = "done_reason"
-            case totalDuration = "total_duration"
-            case loadDuration = "load_duration"
-            case promptEvalDuration = "prompt_eval_duration"
-            case evalDuration = "eval_duration"
-            case promptEvalCount = "prompt_eval_count"
-            case evalCount = "eval_count"
+        private enum CodingKeys: String, CodingKey {
+            case response, doneReason, totalDuration, loadDuration
+            case promptEvalDuration, evalDuration, promptEvalCount, evalCount
         }
 
         init(from decoder: Decoder) throws {
@@ -60,11 +54,18 @@ final class OllamaClient: @unchecked Sendable {
     private struct PrewarmRequest: Encodable {
         let model: String
         let keepAlive: String
+    }
 
-        enum CodingKeys: String, CodingKey {
-            case model
-            case keepAlive = "keep_alive"
-        }
+    private static func makeSnakeCaseEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return encoder
+    }
+
+    private static func makeSnakeCaseDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
     }
 
     private let baseURL: URL
@@ -84,16 +85,8 @@ final class OllamaClient: @unchecked Sendable {
     }
 
     func generate(_ body: OllamaCleaner.GenerateRequest) async throws -> TextModelGeneration {
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/generate"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 45
-        let encodedBody = try JSONEncoder().encode(body)
-        request.httpBody = encodedBody
-
-        let (data, response) = try await session.data(for: request)
-        try requireSuccess(response)
-        let result = try JSONDecoder().decode(GenerateResponse.self, from: data)
+        let data = try await postGenerate(body)
+        let result = try Self.makeSnakeCaseDecoder().decode(GenerateResponse.self, from: data)
         if let trace = DictationTrace.current {
             let values: [(DictationTrace.Field, Double?)] = [
                 (.ollamaTotalMs, result.totalDuration.map { $0 / 1_000_000 }),
@@ -137,15 +130,18 @@ final class OllamaClient: @unchecked Sendable {
     }
 
     func prewarm(model: String) async throws {
+        _ = try await postGenerate(PrewarmRequest(model: model, keepAlive: OllamaCleaner.keepAlive))
+    }
+
+    private func postGenerate<T: Encodable>(_ body: T) async throws -> Data {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/generate"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 45
-        request.httpBody = try JSONEncoder().encode(
-            PrewarmRequest(model: model, keepAlive: OllamaCleaner.keepAlive)
-        )
-        let (_, response) = try await session.data(for: request)
+        request.httpBody = try Self.makeSnakeCaseEncoder().encode(body)
+        let (data, response) = try await session.data(for: request)
         try requireSuccess(response)
+        return data
     }
 
     private func requireSuccess(_ response: URLResponse) throws {
@@ -227,24 +223,9 @@ struct OllamaCleaner {
         let think: ThinkValue
         let options: Options
 
-        enum CodingKeys: String, CodingKey {
-            case model
-            case keepAlive = "keep_alive"
-            case system
-            case prompt
-            case stream
-            case think
-            case options
-        }
-
         struct Options: Encodable {
             let temperature: Double
             let numPredict: Int
-
-            enum CodingKeys: String, CodingKey {
-                case temperature
-                case numPredict = "num_predict"
-            }
         }
     }
 

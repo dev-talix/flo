@@ -274,13 +274,7 @@ private final class OutcomeReceiver {
     }
 
     func receive(_ outcome: DictationSessionOutcome) {
-        let generation: Int
-        switch outcome {
-        case .finalTranscript(let value, _), .insufficientVoice(let value),
-             .emptyTranscript(let value), .failed(let value, _):
-            generation = value
-        }
-        resolve(generation: generation, result: .success(outcome))
+        resolve(generation: outcome.generation, result: .success(outcome))
     }
 
     func fail(generation: Int, error: Error) {
@@ -301,10 +295,7 @@ private enum ReplayTimingSink {
 
     static func write(_ event: DictationTrace.Event) {
         queue.async {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            guard let data = try? encoder.encode(event) else { return }
+            guard let data = try? PrivateStorage.iso8601Encoder(formatting: [.sortedKeys]).encode(event) else { return }
             var line = Data("timing ".utf8)
             line.append(data)
             line.append(Data("\n".utf8))

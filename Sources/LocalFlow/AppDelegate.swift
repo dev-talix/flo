@@ -1306,117 +1306,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
 
-        statusMenuItem = NSMenuItem(
-            title: "Loading model…",
-            action: #selector(openSettings),
-            keyEquivalent: ""
-        )
-        statusMenuItem.target = self
+        statusMenuItem = addMenuItem(to: menu, title: "Loading model…", action: #selector(openSettings))
         statusMenuItem.isEnabled = false
-        menu.addItem(statusMenuItem)
 
-        lastErrorMenuItem = NSMenuItem(
-            title: "Last Error…",
-            action: #selector(openSettings),
-            keyEquivalent: ""
-        )
-        lastErrorMenuItem.target = self
+        lastErrorMenuItem = addMenuItem(to: menu, title: "Last Error…", action: #selector(openSettings))
         lastErrorMenuItem.isHidden = true
-        menu.addItem(lastErrorMenuItem)
         menu.addItem(.separator())
 
         // Safety nets: re-copy past transcripts, retry a failed one.
-        recentMenuItem = NSMenuItem(title: "Recent Dictations", action: nil, keyEquivalent: "")
-        recentMenuItem.submenu = NSMenu()
-        menu.addItem(recentMenuItem)
+        recentMenuItem = addSubmenu(to: menu, title: "Recent Dictations")
 
-        retryMenuItem = NSMenuItem(
-            title: "Retry Dictation",
-            action: #selector(retryFailedDictation),
-            keyEquivalent: ""
-        )
-        retryMenuItem.target = self
+        retryMenuItem = addMenuItem(to: menu, title: "Retry Dictation", action: #selector(retryFailedDictation))
         retryMenuItem.isHidden = true
-        menu.addItem(retryMenuItem)
 
-        let fixItem = NSMenuItem(
+        addMenuItem(
+            to: menu,
             title: "Fix Last Dictation…",
             action: #selector(fixLastDictation),
-            keyEquivalent: ""
+            toolTip: "Copy your corrected text, then pick this to teach Flo the fix"
         )
-        fixItem.target = self
-        fixItem.toolTip = "Copy your corrected text, then pick this to teach Flo the fix"
-        menu.addItem(fixItem)
-
-        let historyItem = NSMenuItem(
+        addMenuItem(
+            to: menu,
             title: "Dictation History",
             action: #selector(openDictationHistory),
-            keyEquivalent: ""
+            toolTip: "Daily Markdown log of every dictation, stored on this Mac"
         )
-        historyItem.target = self
-        historyItem.toolTip = "Daily Markdown log of every dictation, stored on this Mac"
-        menu.addItem(historyItem)
         menu.addItem(.separator())
 
         // Quick actions: the settings people flip most often, applied through
         // the same SettingsModel entry point as the settings window. Checkmarks
         // and the mic list are refreshed in menuWillOpen.
-        hotkeyMenuItem = NSMenuItem(title: "Shortcut", action: nil, keyEquivalent: "")
-        let hotkeyMenu = NSMenu()
+        hotkeyMenuItem = addSubmenu(to: menu, title: "Shortcut")
         for key in HotkeyManager.Key.allCases {
-            let item = NSMenuItem(title: key.label, action: #selector(selectHotkey(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = key
-            hotkeyMenu.addItem(item)
+            addMenuItem(
+                to: hotkeyMenuItem.submenu!,
+                title: key.label,
+                action: #selector(selectHotkey(_:)),
+                representedObject: key
+            )
         }
-        hotkeyMenuItem.submenu = hotkeyMenu
-        menu.addItem(hotkeyMenuItem)
 
-        modelMenuItem = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
-        let modelMenu = NSMenu()
+        modelMenuItem = addSubmenu(to: menu, title: "Model")
         var previousGroup: String?
         for entry in TranscriptionModel.all {
-            if let previousGroup, previousGroup != entry.group { modelMenu.addItem(.separator()) }
+            if let previousGroup, previousGroup != entry.group { modelMenuItem.submenu!.addItem(.separator()) }
             previousGroup = entry.group
-            let item = NSMenuItem(title: entry.label, action: #selector(selectWhisperModel(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = entry.id
-            modelMenu.addItem(item)
+            addMenuItem(
+                to: modelMenuItem.submenu!,
+                title: entry.label,
+                action: #selector(selectWhisperModel(_:)),
+                representedObject: entry.id
+            )
         }
-        modelMenuItem.submenu = modelMenu
-        menu.addItem(modelMenuItem)
 
         // Rebuilt fresh each open so plugging/unplugging a mic is reflected.
-        micMenuItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
-        micMenuItem.submenu = NSMenu()
-        menu.addItem(micMenuItem)
+        micMenuItem = addSubmenu(to: menu, title: "Microphone")
         menu.addItem(.separator())
 
         // Everything configurable lives in the settings window.
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        addMenuItem(to: menu, title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
 
         // Kept in the menu (not just Settings): it's the recovery path the
         // hotkey-failure banner points at.
-        let permissionsItem = NSMenuItem(
-            title: "Accessibility…",
-            action: #selector(openAccessibilitySettings),
-            keyEquivalent: ""
-        )
-        permissionsItem.target = self
-        menu.addItem(permissionsItem)
-
-        let updateItem = NSMenuItem(
+        addMenuItem(to: menu, title: "Accessibility…", action: #selector(openAccessibilitySettings))
+        addMenuItem(
+            to: menu,
             title: "Check for Updates…",
             action: #selector(UpdateController.checkForUpdates(_:)),
-            keyEquivalent: ""
+            target: updates
         )
-        updateItem.target = updates
-        menu.addItem(updateItem)
-
-        let quitItem = NSMenuItem(title: "Quit \(AppIdentity.current.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quitItem)
+        addMenuItem(
+            to: menu,
+            title: "Quit \(AppIdentity.current.name)",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q",
+            target: nil
+        )
 
         menu.delegate = self
         statusItem.menu = menu
@@ -1600,15 +1565,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let summary = proposals.map { "“\($0.wrong)” → \($0.right)" }.joined(separator: "\n")
-        let alert = NSAlert()
-        alert.messageText = proposals.count == 1 ? "Learn this correction?" : "Learn these \(proposals.count) corrections?"
-        alert.informativeText = summary
-            + "\n\nThese will be applied to future dictations, and the corrected words "
-            + "join the recognition vocabulary."
-        alert.addButton(withTitle: "Learn")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let response = PrivateStorage.presentAlert(
+            title: proposals.count == 1 ? "Learn this correction?" : "Learn these \(proposals.count) corrections?",
+            message: summary
+                + "\n\nThese will be applied to future dictations, and the corrected words "
+                + "join the recognition vocabulary.",
+            buttons: ["Learn", "Cancel"]
+        )
+        guard response == .alertFirstButtonReturn else { return }
 
         var stored = Settings.corrections
         for proposal in proposals {
@@ -1620,12 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentFixAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        PrivateStorage.presentAlert(title: title, message: message)
     }
 
     /// Opens today's log when there is one, otherwise the folder (created
@@ -1637,12 +1596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.activateFileViewerSelecting([today])
             return
         }
-        try? FileManager.default.createDirectory(
-            at: DictationHistory.folder,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        NSWorkspace.shared.open(DictationHistory.folder)
+        _ = try? PrivateStorage.openPrivateFolder(DictationHistory.folder)
     }
 
     @objc private func openAccessibilitySettings() {
@@ -1684,6 +1638,55 @@ extension AppDelegate: NSMenuDelegate {
         refreshStatusUI()
     }
 
+    @discardableResult
+    private func addMenuItem(
+        to menu: NSMenu,
+        title: String,
+        action: Selector,
+        keyEquivalent: String = "",
+        representedObject: Any? = nil,
+        state: NSControl.StateValue = .off,
+        toolTip: String? = nil
+    ) -> NSMenuItem {
+        addMenuItem(
+            to: menu,
+            title: title,
+            action: action,
+            keyEquivalent: keyEquivalent,
+            target: self,
+            representedObject: representedObject,
+            state: state,
+            toolTip: toolTip
+        )
+    }
+
+    @discardableResult
+    private func addMenuItem(
+        to menu: NSMenu,
+        title: String,
+        action: Selector,
+        keyEquivalent: String = "",
+        target: AnyObject?,
+        representedObject: Any? = nil,
+        state: NSControl.StateValue = .off,
+        toolTip: String? = nil
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        item.target = target
+        item.representedObject = representedObject
+        item.state = state
+        item.toolTip = toolTip
+        menu.addItem(item)
+        return item
+    }
+
+    private func addSubmenu(to menu: NSMenu, title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = NSMenu()
+        menu.addItem(item)
+        return item
+    }
+
     private func rebuildRecentDictationsMenu() {
         guard let submenu = recentMenuItem.submenu else { return }
         submenu.removeAllItems()
@@ -1691,11 +1694,13 @@ extension AppDelegate: NSMenuDelegate {
         for dictation in recentTranscripts {
             let text = dictation.text
             let title = text.count > 45 ? String(text.prefix(45)) + "…" : text
-            let item = NSMenuItem(title: title, action: #selector(copyRecentDictation(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = text
-            item.toolTip = "Copy to clipboard"
-            submenu.addItem(item)
+            addMenuItem(
+                to: submenu,
+                title: title,
+                action: #selector(copyRecentDictation(_:)),
+                representedObject: text,
+                toolTip: "Copy to clipboard"
+            )
         }
     }
 
@@ -1723,32 +1728,31 @@ extension AppDelegate: NSMenuDelegate {
         let defaultName = AudioDevices.defaultInputDeviceID().flatMap { id in
             devices.first(where: { $0.id == id })?.name
         }
-        let defaultItem = NSMenuItem(
+        addMenuItem(
+            to: submenu,
             title: defaultName.map { "System Default (\($0))" } ?? "System Default",
-            action: #selector(selectMicrophone(_:)), keyEquivalent: ""
+            action: #selector(selectMicrophone(_:)),
+            state: currentUID == nil ? .on : .off
         )
-        defaultItem.target = self
-        defaultItem.representedObject = nil
-        defaultItem.state = currentUID == nil ? .on : .off
-        submenu.addItem(defaultItem)
 
         for device in devices {
-            let item = NSMenuItem(title: device.name, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = device.uid
-            item.state = currentUID == device.uid ? .on : .off
-            submenu.addItem(item)
+            addMenuItem(
+                to: submenu,
+                title: device.name,
+                action: #selector(selectMicrophone(_:)),
+                representedObject: device.uid,
+                state: currentUID == device.uid ? .on : .off
+            )
         }
 
         if let uid = currentUID, !devices.contains(where: { $0.uid == uid }) {
-            let item = NSMenuItem(
+            addMenuItem(
+                to: submenu,
                 title: AudioDevices.unavailableSavedMicLabel(systemDefaultName: defaultName),
-                action: #selector(selectMicrophone(_:)), keyEquivalent: ""
+                action: #selector(selectMicrophone(_:)),
+                representedObject: uid,
+                state: .on
             )
-            item.target = self
-            item.representedObject = uid
-            item.state = .on
-            submenu.addItem(item)
         }
     }
 

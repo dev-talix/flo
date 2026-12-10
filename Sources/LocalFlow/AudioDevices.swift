@@ -7,10 +7,8 @@ struct AudioInputDevice {
     let name: String
 }
 
-/// CoreAudio HAL queries for input-capable devices. AVAudioEngine's input
-/// node follows the system default mic; recording from a specific one means
-/// resolving its stable UID (what we persist) to today's transient
-/// AudioDeviceID and pinning that on the input unit.
+/// CoreAudio HAL queries for input-capable devices. Resolves stable device
+/// UIDs (what we persist), built-in mic fallback, and system-default changes.
 enum AudioDevices {
     static func inputDevices() -> [AudioInputDevice] {
         allDeviceIDs().compactMap { id in
@@ -23,10 +21,6 @@ enum AudioDevices {
                   let name = stringProperty(id, kAudioObjectPropertyName) else { return nil }
             return AudioInputDevice(id: id, uid: uid, name: name)
         }
-    }
-
-    static func deviceID(forUID uid: String) -> AudioDeviceID? {
-        inputDevices().first { $0.uid == uid }?.id
     }
 
     /// The built-in microphone — the fallback when a chosen device (often a

@@ -16,26 +16,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-and-test:
-    # Same SDK the release job ships with, so FoundationModels code paths and
-    # SDK-dependent warnings show up here first.
-    runs-on: blacksmith-6vcpu-macos-26
+  lint:
+    name: Lint & detect changes
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    outputs:
+      needs_macos: ${{ steps.changes.outputs.needs_macos }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Restore SwiftPM cache
-        id: swiftpm-cache
-        uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/.swiftpm
-            .build
-          # Bump the version when a restored .build goes stale. Repo renames
-          # move the checkout path and break the old cache (v2: walkie, v3: flo,
-          # v4: macos-15 to macos-26 toolchain).
-          key: ${{ runner.os }}-swiftpm-v4-${{ hashFiles('Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-v4-
+          fetch-depth: 0
 
       - name: Lint shell scripts
         run: |
@@ -58,30 +47,152 @@ jobs:
           fi
           echo "scripts are ASCII-clean"
 
-      - name: Test release contract
+      - name: Detect macOS build inputs
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          swift package resolve
-          bash Tests/ReleaseContractTests.sh
-          python3 Tests/LocalAppIdleTests.py
+          set -euo pipefail
+          RANGE_BASE="$BEFORE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            RANGE_BASE="$BASE_SHA"
+          fi
 
-      - name: Build
-        run: swift build
+          # Fail open to running the macOS job if the diff range cannot be determined.
+          if [[ ! "$RANGE_BASE" =~ ^[0-9a-f]{40}$ ]] || \
+             [[ "$RANGE_BASE" == "0000000000000000000000000000000000000000" ]] || \
+             ! git cat-file -e "$RANGE_BASE^{commit}" 2>/dev/null; then
+            echo "needs_macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NEEDS_MACOS=false
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            # docs/development.md is checked by ReleaseContractTests.sh, so keep
+            # it triggering the macOS job. Skip macOS only for non-contract docs
+            # and release-please metadata.
+            case "$path" in
+              README.md|CHANGELOG.md|SECURITY.md|CONTEXT.md|LICENSE|\
+              docs/images/*|docs/flows/*|docs/dictation-timings.md|\
+              docs/usage-review-*.md|docs/voice-clone-trial.md|\
+              .github/dependabot.yml|.github/release-please-config.json|\
+              .github/.release-please-manifest.json)
+                ;;
+              *)
+                NEEDS_MACOS=true
+                break
+                ;;
+            esac
+          done < <(git diff --name-only "$RANGE_BASE" "$HEAD_SHA")
+
+          echo "needs_macos=$NEEDS_MACOS" >> "$GITHUB_OUTPUT"
+          echo "needs_macos=$NEEDS_MACOS"
+
+  build-and-test:
+    needs: lint
+    if: needs.lint.outputs.needs_macos == 'true'
+    # Same SDK the release job ships with, so FoundationModels code paths and
+    # SDK-dependent warnings show up here first.
+    runs-on: blacksmith-6vcpu-macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Identify Swift toolchain
+        id: toolchain
+        run: |
+          sw_vers -productVersion > "$RUNNER_TEMP/ci-toolchain.txt"
+          xcodebuild -version >> "$RUNNER_TEMP/ci-toolchain.txt"
+          swift --version >> "$RUNNER_TEMP/ci-toolchain.txt"
+          fingerprint=$(shasum -a 256 "$RUNNER_TEMP/ci-toolchain.txt" | cut -d ' ' -f 1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore SwiftPM package cache
+        id: swiftpm-packages
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-packages-v1-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-packages-v1-
+
+      - name: Restore SwiftPM build cache
+        id: swiftpm-build
+        uses: actions/cache/restore@v6
+        with:
+          path: .build
+          # Bump the version when a restored .build goes stale. Repo renames
+          # move the checkout path and break the old cache (v2: walkie, v3: flo,
+          # v4: macos-15 to macos-26 toolchain, v5: Swift 6.2 ASR-only FluidAudio).
+          key: ${{ runner.os }}-ci-build-v5-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-build-v5-${{ steps.toolchain.outputs.fingerprint }}-
+
+      - name: Resolve packages
+        run: swift package resolve
 
       - name: Test
         run: |
-          swift test
-          python3 Tests/TranscribeCLITests.py
-          python3 -B Tests/CaptureFailureBoundaryTests.py
-          python3 -B Tests/CommandAbandonmentBoundaryTests.py
+          set -euo pipefail
+          LOG_DIR="$RUNNER_TEMP/ci-logs"
+          mkdir -p "$LOG_DIR"
+
+          # Run independent contract and standalone-swiftc suites concurrently
+          # with `swift test` (which builds LocalFlow and LocalFlowTests in one pass).
+          bash Tests/ReleaseContractTests.sh > "$LOG_DIR/release-contract.log" 2>&1 &
+          PID_CONTRACT=$!
+          python3 Tests/LocalAppIdleTests.py > "$LOG_DIR/local-app-idle.log" 2>&1 &
+          PID_IDLE=$!
+          python3 Tests/TranscribeCLITests.py > "$LOG_DIR/transcribe-cli.log" 2>&1 &
+          PID_CLI=$!
+          python3 -B Tests/CaptureFailureBoundaryTests.py > "$LOG_DIR/capture-failure.log" 2>&1 &
+          PID_CAPTURE=$!
+          python3 -B Tests/CommandAbandonmentBoundaryTests.py > "$LOG_DIR/command-abandonment.log" 2>&1 &
+          PID_COMMAND=$!
+
+          FAILED=0
+          if ! swift test; then
+            FAILED=1
+          fi
+
+          wait_suite() {
+            local name="$1"
+            local pid="$2"
+            local log="$3"
+            if wait "$pid"; then
+              echo "=== PASS: $name ==="
+              cat "$log"
+            else
+              echo "=== FAIL: $name ===" >&2
+              cat "$log" >&2
+              FAILED=1
+            fi
+          }
+
+          wait_suite "ReleaseContractTests.sh" "$PID_CONTRACT" "$LOG_DIR/release-contract.log"
+          wait_suite "LocalAppIdleTests.py" "$PID_IDLE" "$LOG_DIR/local-app-idle.log"
+          wait_suite "TranscribeCLITests.py" "$PID_CLI" "$LOG_DIR/transcribe-cli.log"
+          wait_suite "CaptureFailureBoundaryTests.py" "$PID_CAPTURE" "$LOG_DIR/capture-failure.log"
+          wait_suite "CommandAbandonmentBoundaryTests.py" "$PID_COMMAND" "$LOG_DIR/command-abandonment.log"
+
+          exit "$FAILED"
 
       # Only main saves. PR caches are scoped to their own ref, so each
-      # Dependabot PR would otherwise store another ~800 MB copy that nothing
-      # else can restore. PRs restore main's cache instead.
-      - name: Save SwiftPM cache
-        if: github.ref == 'refs/heads/main' && steps.swiftpm-cache.outputs.cache-hit != 'true'
+      # Dependabot PR would otherwise store another copy that nothing else
+      # can restore. PRs restore main's cache instead.
+      - name: Save SwiftPM package cache
+        if: github.ref == 'refs/heads/main' && steps.swiftpm-packages.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ~/.swiftpm
-            .build
-          key: ${{ steps.swiftpm-cache.outputs.cache-primary-key }}
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.swiftpm-packages.outputs.cache-primary-key }}
+
+      - name: Save SwiftPM build cache
+        if: github.ref == 'refs/heads/main' && steps.swiftpm-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .build
+          key: ${{ steps.swiftpm-build.outputs.cache-primary-key }}

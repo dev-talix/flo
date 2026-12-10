@@ -123,138 +123,86 @@ final class SettingsApplication {
     ) {
         precondition(supportedWhisperModels.contains(defaultWhisperModel))
 
+        let supported = Set(supportedWhisperModels)
         self.defaults = defaults
-        self.supportedWhisperModels = Set(supportedWhisperModels)
+        self.supportedWhisperModels = supported
         self.effects = effects
         self.loginItem = loginItem
 
-        let hotkey = Self.loadHotkey(from: defaults)
-        let whisperModel = Self.loadWhisperModel(
-            from: defaults,
-            supported: self.supportedWhisperModels,
-            defaultModel: defaultWhisperModel
-        )
-        let microphoneUID = Self.loadMicrophone(from: defaults)
-        let automaticUpdates = Self.loadAutomaticUpdates(from: defaults)
-        let commandHotkey = Self.loadCommandHotkey(from: defaults)
-        let keepMicWarm = Self.loadBool(from: defaults, key: Settings.Key.keepMicWarm, default: true)
-        let liveTranscript = Self.loadBool(from: defaults, key: Settings.Key.liveTranscript, default: true)
-        let cleanupEnabled = Self.loadBool(from: defaults, key: Settings.Key.cleanupEnabled, default: false)
-        let literalFormatting = Self.loadBool(from: defaults, key: Settings.Key.literalFormatting, default: false)
-        let commandModeEnabled = Self.loadBool(
-            from: defaults,
-            key: Settings.Key.commandModeEnabled,
-            default: true
-        )
-        let theme = Self.loadTheme(from: defaults)
-        let soundCues = Self.loadBool(from: defaults, key: Settings.Key.soundCues, default: true)
-        let customVocabulary = defaults.string(forKey: Settings.Key.customVocabulary) ?? ""
-        let corrections = Self.loadCorrections(from: defaults)
-        let ollamaModel = defaults.string(forKey: Settings.Key.ollamaModel) ?? "s1-mini"
-        let ollamaCommandModel = defaults.string(forKey: Settings.Key.ollamaCommandModel) ?? "gemma3:4b"
-        let commandReasoning = ReasoningLevel(
-            rawValue: defaults.string(forKey: Settings.Key.commandReasoning) ?? ""
-        ) ?? .off
-        let saveHistory = Self.loadBool(from: defaults, key: Settings.Key.saveHistory, default: true)
-        let saveDiagnosticRecordings = Self.loadBool(
-            from: defaults,
-            key: Settings.Key.saveDiagnosticRecordings,
-            default: false
-        )
-
-        let savePersonalVoice = Self.loadBool(
-            from: defaults,
-            key: Settings.Key.savePersonalVoice,
-            default: false
-        )
-
-        values = Values(
-            hotkey: hotkey,
-            whisperModel: whisperModel,
-            microphoneUID: microphoneUID,
-            automaticUpdates: automaticUpdates,
+        let loaded = Values(
+            hotkey: Settings.loadRawValue(from: defaults, key: Settings.Key.hotkey, default: .rightOption),
+            whisperModel: defaults.string(forKey: Settings.Key.whisperModel)
+                .flatMap { supported.contains($0) ? $0 : nil } ?? defaultWhisperModel,
+            microphoneUID: Self.normalizedMicrophone(defaults.string(forKey: Settings.Key.inputDeviceUID)),
+            automaticUpdates: Settings.loadBool(from: defaults, key: Settings.Key.automaticUpdates, default: true),
             startAtLogin: loginItem.isEnabled(),
-            commandHotkey: commandHotkey,
-            keepMicWarm: keepMicWarm,
-            liveTranscript: liveTranscript,
-            cleanupEnabled: cleanupEnabled,
-            literalFormatting: literalFormatting,
-            commandModeEnabled: commandModeEnabled,
-            theme: theme,
-            soundCues: soundCues,
-            customVocabulary: customVocabulary,
-            corrections: corrections,
-            ollamaModel: ollamaModel,
-            ollamaCommandModel: ollamaCommandModel,
-            commandReasoning: commandReasoning,
-            saveHistory: saveHistory,
-            saveDiagnosticRecordings: saveDiagnosticRecordings,
-            savePersonalVoice: savePersonalVoice
+            commandHotkey: Settings.loadRawValue(from: defaults, key: Settings.Key.commandHotkey, default: .rightOption),
+            keepMicWarm: Settings.loadBool(from: defaults, key: Settings.Key.keepMicWarm, default: true),
+            liveTranscript: Settings.loadBool(from: defaults, key: Settings.Key.liveTranscript, default: true),
+            cleanupEnabled: Settings.loadBool(from: defaults, key: Settings.Key.cleanupEnabled, default: false),
+            literalFormatting: Settings.loadBool(from: defaults, key: Settings.Key.literalFormatting, default: false),
+            commandModeEnabled: Settings.loadBool(from: defaults, key: Settings.Key.commandModeEnabled, default: true),
+            theme: Settings.loadRawValue(from: defaults, key: Settings.Key.hudTheme, default: .classic),
+            soundCues: Settings.loadBool(from: defaults, key: Settings.Key.soundCues, default: true),
+            customVocabulary: defaults.string(forKey: Settings.Key.customVocabulary) ?? "",
+            corrections: Settings.loadCorrections(from: defaults).map { Correction(wrong: $0.wrong, right: $0.right) },
+            ollamaModel: defaults.string(forKey: Settings.Key.ollamaModel) ?? "s1-mini",
+            ollamaCommandModel: defaults.string(forKey: Settings.Key.ollamaCommandModel) ?? "gemma3:4b",
+            commandReasoning: Settings.loadRawValue(from: defaults, key: Settings.Key.commandReasoning, default: .off),
+            saveHistory: Settings.loadBool(from: defaults, key: Settings.Key.saveHistory, default: true),
+            saveDiagnosticRecordings: Settings.loadBool(from: defaults, key: Settings.Key.saveDiagnosticRecordings, default: false),
+            savePersonalVoice: Settings.loadBool(from: defaults, key: Settings.Key.savePersonalVoice, default: false)
         )
+        values = loaded
 
         // Repair missing or malformed values without treating startup as a
-        // user change. Live effects run only through apply(_:from:).
-        defaults.set(hotkey.rawValue, forKey: Settings.Key.hotkey)
-        defaults.set(whisperModel, forKey: Settings.Key.whisperModel)
-        if let microphoneUID {
-            defaults.set(microphoneUID, forKey: Settings.Key.inputDeviceUID)
-        } else {
-            defaults.removeObject(forKey: Settings.Key.inputDeviceUID)
-        }
-        defaults.set(automaticUpdates, forKey: Settings.Key.automaticUpdates)
-        defaults.set(commandHotkey.rawValue, forKey: Settings.Key.commandHotkey)
-        defaults.set(keepMicWarm, forKey: Settings.Key.keepMicWarm)
-        defaults.set(liveTranscript, forKey: Settings.Key.liveTranscript)
-        defaults.set(cleanupEnabled, forKey: Settings.Key.cleanupEnabled)
-        defaults.set(literalFormatting, forKey: Settings.Key.literalFormatting)
-        defaults.set(commandModeEnabled, forKey: Settings.Key.commandModeEnabled)
-        defaults.set(theme.rawValue, forKey: Settings.Key.hudTheme)
-        defaults.set(soundCues, forKey: Settings.Key.soundCues)
-        defaults.set(customVocabulary, forKey: Settings.Key.customVocabulary)
-        defaults.set(Self.encodedCorrections(corrections), forKey: Settings.Key.corrections)
-        defaults.set(ollamaModel, forKey: Settings.Key.ollamaModel)
-        defaults.set(ollamaCommandModel, forKey: Settings.Key.ollamaCommandModel)
-        defaults.set(commandReasoning.rawValue, forKey: Settings.Key.commandReasoning)
-        defaults.set(saveHistory, forKey: Settings.Key.saveHistory)
-        defaults.set(saveDiagnosticRecordings, forKey: Settings.Key.saveDiagnosticRecordings)
-        defaults.set(savePersonalVoice, forKey: Settings.Key.savePersonalVoice)
+        // user change. Live effects run only through apply(_:).
+        defaults.set(loaded.hotkey.rawValue, forKey: Settings.Key.hotkey)
+        defaults.set(loaded.whisperModel, forKey: Settings.Key.whisperModel)
+        persistOptionalString(loaded.microphoneUID, forKey: Settings.Key.inputDeviceUID)
+        defaults.set(loaded.automaticUpdates, forKey: Settings.Key.automaticUpdates)
+        defaults.set(loaded.commandHotkey.rawValue, forKey: Settings.Key.commandHotkey)
+        defaults.set(loaded.keepMicWarm, forKey: Settings.Key.keepMicWarm)
+        defaults.set(loaded.liveTranscript, forKey: Settings.Key.liveTranscript)
+        defaults.set(loaded.cleanupEnabled, forKey: Settings.Key.cleanupEnabled)
+        defaults.set(loaded.literalFormatting, forKey: Settings.Key.literalFormatting)
+        defaults.set(loaded.commandModeEnabled, forKey: Settings.Key.commandModeEnabled)
+        defaults.set(loaded.theme.rawValue, forKey: Settings.Key.hudTheme)
+        defaults.set(loaded.soundCues, forKey: Settings.Key.soundCues)
+        defaults.set(loaded.customVocabulary, forKey: Settings.Key.customVocabulary)
+        defaults.set(Self.encodedCorrections(loaded.corrections), forKey: Settings.Key.corrections)
+        defaults.set(loaded.ollamaModel, forKey: Settings.Key.ollamaModel)
+        defaults.set(loaded.ollamaCommandModel, forKey: Settings.Key.ollamaCommandModel)
+        defaults.set(loaded.commandReasoning.rawValue, forKey: Settings.Key.commandReasoning)
+        defaults.set(loaded.saveHistory, forKey: Settings.Key.saveHistory)
+        defaults.set(loaded.saveDiagnosticRecordings, forKey: Settings.Key.saveDiagnosticRecordings)
+        defaults.set(loaded.savePersonalVoice, forKey: Settings.Key.savePersonalVoice)
     }
 
     @discardableResult
     func apply(_ change: Change) -> Result<Void, Failure> {
         switch change {
         case .hotkey(let hotkey):
-            guard hotkey != values.hotkey else { return .success(()) }
-            defaults.set(hotkey.rawValue, forKey: Settings.Key.hotkey)
-            values.hotkey = hotkey
-            effects.applyHotkey(hotkey)
-            effects.applyCommandHotkey(values.commandHotkey)
+            update(\.hotkey, to: hotkey, key: Settings.Key.hotkey, encode: \.rawValue) {
+                effects.applyHotkey($0)
+                effects.applyCommandHotkey(values.commandHotkey)
+            }
 
         case .whisperModel(let model):
             guard supportedWhisperModels.contains(model) else {
                 return .failure(.unsupportedWhisperModel)
             }
-            guard model != values.whisperModel else { return .success(()) }
-            defaults.set(model, forKey: Settings.Key.whisperModel)
-            values.whisperModel = model
-            effects.reloadWhisperModel(model)
+            update(\.whisperModel, to: model, key: Settings.Key.whisperModel, effect: effects.reloadWhisperModel)
 
         case .microphone(let uid):
-            let uid = Self.normalizedMicrophone(uid)
-            guard uid != values.microphoneUID else { return .success(()) }
-            if let uid {
-                defaults.set(uid, forKey: Settings.Key.inputDeviceUID)
-            } else {
-                defaults.removeObject(forKey: Settings.Key.inputDeviceUID)
-            }
-            values.microphoneUID = uid
-            effects.selectMicrophone(uid)
+            let normalized = Self.normalizedMicrophone(uid)
+            guard normalized != values.microphoneUID else { return .success(()) }
+            persistOptionalString(normalized, forKey: Settings.Key.inputDeviceUID)
+            values.microphoneUID = normalized
+            effects.selectMicrophone(normalized)
 
         case .automaticUpdates(let enabled):
-            guard enabled != values.automaticUpdates else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.automaticUpdates)
-            values.automaticUpdates = enabled
-            effects.applyAutomaticUpdates(enabled)
+            update(\.automaticUpdates, to: enabled, key: Settings.Key.automaticUpdates, effect: effects.applyAutomaticUpdates)
 
         case .startAtLogin(let enabled):
             values.startAtLogin = loginItem.isEnabled()
@@ -269,93 +217,57 @@ final class SettingsApplication {
             }
 
         case .commandHotkey(let hotkey):
-            guard hotkey != values.commandHotkey else { return .success(()) }
-            defaults.set(hotkey.rawValue, forKey: Settings.Key.commandHotkey)
-            values.commandHotkey = hotkey
-            effects.applyCommandHotkey(hotkey)
+            update(\.commandHotkey, to: hotkey, key: Settings.Key.commandHotkey, encode: \.rawValue, effect: effects.applyCommandHotkey)
 
         case .keepMicWarm(let enabled):
-            guard enabled != values.keepMicWarm else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.keepMicWarm)
-            values.keepMicWarm = enabled
-            effects.applyKeepMicWarm(enabled)
+            update(\.keepMicWarm, to: enabled, key: Settings.Key.keepMicWarm, effect: effects.applyKeepMicWarm)
 
         case .liveTranscript(let enabled):
             // The overlay reads the setting each time it presents.
-            guard enabled != values.liveTranscript else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.liveTranscript)
-            values.liveTranscript = enabled
+            update(\.liveTranscript, to: enabled, key: Settings.Key.liveTranscript)
 
         case .cleanupEnabled(let enabled):
-            guard enabled != values.cleanupEnabled else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.cleanupEnabled)
-            values.cleanupEnabled = enabled
-            effects.applyCleanupEnabled(enabled)
+            update(\.cleanupEnabled, to: enabled, key: Settings.Key.cleanupEnabled, effect: effects.applyCleanupEnabled)
 
         case .literalFormatting(let enabled):
-            guard enabled != values.literalFormatting else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.literalFormatting)
-            values.literalFormatting = enabled
+            update(\.literalFormatting, to: enabled, key: Settings.Key.literalFormatting)
 
         case .commandModeEnabled(let enabled):
-            guard enabled != values.commandModeEnabled else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.commandModeEnabled)
-            values.commandModeEnabled = enabled
-            effects.applyCommandModeEnabled(enabled)
+            update(\.commandModeEnabled, to: enabled, key: Settings.Key.commandModeEnabled, effect: effects.applyCommandModeEnabled)
 
         case .theme(let theme):
-            guard theme != values.theme else { return .success(()) }
-            defaults.set(theme.rawValue, forKey: Settings.Key.hudTheme)
-            values.theme = theme
-            effects.applyTheme(theme)
+            update(\.theme, to: theme, key: Settings.Key.hudTheme, encode: \.rawValue, effect: effects.applyTheme)
 
         case .soundCues(let enabled):
-            guard enabled != values.soundCues else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.soundCues)
-            values.soundCues = enabled
-            effects.applySoundCues(enabled)
+            update(\.soundCues, to: enabled, key: Settings.Key.soundCues, effect: effects.applySoundCues)
 
         case .customVocabulary(let vocabulary):
-            guard vocabulary != values.customVocabulary else { return .success(()) }
-            defaults.set(vocabulary, forKey: Settings.Key.customVocabulary)
-            values.customVocabulary = vocabulary
-            effects.refreshDecoderVocabulary(Self.effectiveVocabulary(from: values))
+            update(\.customVocabulary, to: vocabulary, key: Settings.Key.customVocabulary, effect: { _ in
+                effects.refreshDecoderVocabulary(Self.effectiveVocabulary(from: values))
+            })
 
         case .corrections(let corrections):
-            guard corrections != values.corrections else { return .success(()) }
-            defaults.set(Self.encodedCorrections(corrections), forKey: Settings.Key.corrections)
-            values.corrections = corrections
-            effects.refreshDecoderVocabulary(Self.effectiveVocabulary(from: values))
+            update(\.corrections, to: corrections, key: Settings.Key.corrections, encode: Self.encodedCorrections, effect: { _ in
+                effects.refreshDecoderVocabulary(Self.effectiveVocabulary(from: values))
+            })
 
         case .ollamaModel(let model):
-            guard model != values.ollamaModel else { return .success(()) }
-            defaults.set(model, forKey: Settings.Key.ollamaModel)
-            values.ollamaModel = model
+            update(\.ollamaModel, to: model, key: Settings.Key.ollamaModel)
 
         case .ollamaCommandModel(let model):
-            guard model != values.ollamaCommandModel else { return .success(()) }
-            defaults.set(model, forKey: Settings.Key.ollamaCommandModel)
-            values.ollamaCommandModel = model
+            update(\.ollamaCommandModel, to: model, key: Settings.Key.ollamaCommandModel)
 
         case .commandReasoning(let reasoning):
-            guard reasoning != values.commandReasoning else { return .success(()) }
-            defaults.set(reasoning.rawValue, forKey: Settings.Key.commandReasoning)
-            values.commandReasoning = reasoning
+            update(\.commandReasoning, to: reasoning, key: Settings.Key.commandReasoning, encode: \.rawValue)
 
         case .saveHistory(let saveHistory):
-            guard saveHistory != values.saveHistory else { return .success(()) }
-            defaults.set(saveHistory, forKey: Settings.Key.saveHistory)
-            values.saveHistory = saveHistory
+            update(\.saveHistory, to: saveHistory, key: Settings.Key.saveHistory)
 
         case .saveDiagnosticRecordings(let enabled):
-            guard enabled != values.saveDiagnosticRecordings else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.saveDiagnosticRecordings)
-            values.saveDiagnosticRecordings = enabled
+            update(\.saveDiagnosticRecordings, to: enabled, key: Settings.Key.saveDiagnosticRecordings)
 
         case .savePersonalVoice(let enabled):
-            guard enabled != values.savePersonalVoice else { return .success(()) }
-            defaults.set(enabled, forKey: Settings.Key.savePersonalVoice)
-            values.savePersonalVoice = enabled
+            update(\.savePersonalVoice, to: enabled, key: Settings.Key.savePersonalVoice)
         }
 
         return .success(())
@@ -367,28 +279,25 @@ final class SettingsApplication {
         values.startAtLogin = loginItem.isEnabled()
     }
 
-    private static func loadHotkey(from defaults: UserDefaults) -> HotkeyManager.Key {
-        guard let rawValue = defaults.string(forKey: Settings.Key.hotkey),
-              let hotkey = HotkeyManager.Key(rawValue: rawValue) else {
-            return .rightOption
-        }
-        return hotkey
+    private func update<T: Equatable>(
+        _ path: WritableKeyPath<Values, T>,
+        to newValue: T,
+        key: String,
+        encode: (T) -> Any = { $0 },
+        effect: (T) -> Void = { _ in }
+    ) {
+        guard newValue != values[keyPath: path] else { return }
+        defaults.set(encode(newValue), forKey: key)
+        values[keyPath: path] = newValue
+        effect(newValue)
     }
 
-    private static func loadWhisperModel(
-        from defaults: UserDefaults,
-        supported: Set<String>,
-        defaultModel: String
-    ) -> String {
-        guard let model = defaults.string(forKey: Settings.Key.whisperModel),
-              supported.contains(model) else {
-            return defaultModel
+    private func persistOptionalString(_ value: String?, forKey key: String) {
+        if let value {
+            defaults.set(value, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
         }
-        return model
-    }
-
-    private static func loadMicrophone(from defaults: UserDefaults) -> String? {
-        normalizedMicrophone(defaults.string(forKey: Settings.Key.inputDeviceUID))
     }
 
     private static func normalizedMicrophone(_ uid: String?) -> String? {
@@ -397,44 +306,8 @@ final class SettingsApplication {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func loadAutomaticUpdates(from defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: Settings.Key.automaticUpdates) as? Bool ?? true
-    }
-
-    private static func loadCommandHotkey(from defaults: UserDefaults) -> HotkeyManager.Key {
-        guard let rawValue = defaults.string(forKey: Settings.Key.commandHotkey),
-              let hotkey = HotkeyManager.Key(rawValue: rawValue) else {
-            return .rightOption
-        }
-        return hotkey
-    }
-
-    private static func loadBool(
-        from defaults: UserDefaults,
-        key: String,
-        default defaultValue: Bool
-    ) -> Bool {
-        defaults.object(forKey: key) as? Bool ?? defaultValue
-    }
-
-    private static func loadTheme(from defaults: UserDefaults) -> HudTheme {
-        guard let rawValue = defaults.string(forKey: Settings.Key.hudTheme),
-              let theme = HudTheme(rawValue: rawValue) else {
-            return .classic
-        }
-        return theme
-    }
-
-    private static func loadCorrections(from defaults: UserDefaults) -> [Correction] {
-        (defaults.stringArray(forKey: Settings.Key.corrections) ?? []).compactMap { entry in
-            let parts = entry.components(separatedBy: "\t")
-            guard parts.count == 2 else { return nil }
-            return Correction(wrong: parts[0], right: parts[1])
-        }
-    }
-
     private static func encodedCorrections(_ corrections: [Correction]) -> [String] {
-        corrections.map { "\($0.wrong)\t\($0.right)" }
+        Settings.encodeCorrections(corrections.map { ($0.wrong, $0.right) })
     }
 
     private static func effectiveVocabulary(from values: Values) -> String {

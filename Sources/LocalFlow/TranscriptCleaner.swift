@@ -122,25 +122,39 @@ enum AppleIntelligenceCleaner {
         #endif
     }
 
+    static func respond(
+        instructions: String,
+        prompt: String,
+        temperature: Double,
+        fallback: String
+    ) async throws -> TextModelGeneration {
+        #if canImport(FoundationModels)
+        guard #available(macOS 26.0, *) else {
+            return TextModelGeneration(text: fallback, finishReason: .complete)
+        }
+        // A fresh session per dictation: a reused one accumulates every
+        // previous transcript as context and eventually overflows it.
+        let session = LanguageModelSession(instructions: instructions)
+        let response = try await session.respond(
+            to: prompt,
+            options: GenerationOptions(temperature: temperature)
+        )
+        return TextModelGeneration(text: response.content, finishReason: .complete)
+        #else
+        return TextModelGeneration(text: fallback, finishReason: .complete)
+        #endif
+    }
+
     static func generateCleanup(
         _ rawText: String,
         profile: AppStyleProfile = .general
     ) async throws -> TextModelGeneration {
-        #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *) else {
-            return TextModelGeneration(text: rawText, finishReason: .complete)
-        }
-        // A fresh session per dictation: a reused one accumulates every
-        // previous transcript as context and eventually overflows it.
-        let session = LanguageModelSession(instructions: TranscriptCleanup.instructions(for: profile))
-        let response = try await session.respond(
-            to: rawText,
-            options: GenerationOptions(temperature: 0.1)
+        try await respond(
+            instructions: TranscriptCleanup.instructions(for: profile),
+            prompt: rawText,
+            temperature: 0.1,
+            fallback: rawText
         )
-        return TextModelGeneration(text: response.content, finishReason: .complete)
-        #else
-        return TextModelGeneration(text: rawText, finishReason: .complete)
-        #endif
     }
 }
 
@@ -155,19 +169,12 @@ final class AppleIntelligenceTextModelBackend: AppleTextModelBackend {
     }
 
     func command(system: String, prompt: String) async throws -> TextModelGeneration {
-        #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *) else {
-            return TextModelGeneration(text: "", finishReason: .complete)
-        }
-        let session = LanguageModelSession(instructions: system)
-        let response = try await session.respond(
-            to: prompt,
-            options: GenerationOptions(temperature: 0.3)
+        try await AppleIntelligenceCleaner.respond(
+            instructions: system,
+            prompt: prompt,
+            temperature: 0.3,
+            fallback: ""
         )
-        return TextModelGeneration(text: response.content, finishReason: .complete)
-        #else
-        return TextModelGeneration(text: "", finishReason: .complete)
-        #endif
     }
 
     func prewarm() {

@@ -57,13 +57,7 @@ enum Settings {
     static let defaultWhisperModel = TranscriptionModel.defaultID
 
     static var hotkey: HotkeyManager.Key {
-        get {
-            if let raw = defaults.string(forKey: Key.hotkey),
-               let key = HotkeyManager.Key(rawValue: raw) {
-                return key
-            }
-            return .rightOption
-        }
+        get { loadKey(forKey: Key.hotkey, default: .rightOption) }
         set { defaults.set(newValue.rawValue, forKey: Key.hotkey) }
     }
 
@@ -83,14 +77,20 @@ enum Settings {
     /// heard paired with what it should have written. Stored as
     /// tab-separated "wrong\tright" strings.
     static var corrections: [(wrong: String, right: String)] {
-        get {
-            (defaults.stringArray(forKey: Key.corrections) ?? []).compactMap { entry in
-                let parts = entry.components(separatedBy: "\t")
-                guard parts.count == 2 else { return nil }
-                return (parts[0], parts[1])
-            }
+        get { loadCorrections(from: defaults) }
+        set { defaults.set(encodeCorrections(newValue), forKey: Key.corrections) }
+    }
+
+    static func loadCorrections(from defaults: UserDefaults) -> [(wrong: String, right: String)] {
+        (defaults.stringArray(forKey: Key.corrections) ?? []).compactMap { entry in
+            let parts = entry.components(separatedBy: "\t")
+            guard parts.count == 2 else { return nil }
+            return (parts[0], parts[1])
         }
-        set { defaults.set(newValue.map { "\($0.wrong)\t\($0.right)" }, forKey: Key.corrections) }
+    }
+
+    static func encodeCorrections(_ corrections: [(wrong: String, right: String)]) -> [String] {
+        corrections.map { "\($0.wrong)\t\($0.right)" }
     }
 
     /// The recognition-bias vocabulary the speech engine receives: the
@@ -149,18 +149,12 @@ enum Settings {
     /// Hold-to-edit key for command mode. Must differ from `hotkey`;
     /// `commandModeActive` enforces that.
     static var commandHotkey: HotkeyManager.Key {
-        get {
-            if let raw = defaults.string(forKey: Key.commandHotkey),
-               let key = HotkeyManager.Key(rawValue: raw) {
-                return key
-            }
-            return .rightOption
-        }
+        get { loadKey(forKey: Key.commandHotkey, default: .rightOption) }
         set { defaults.set(newValue.rawValue, forKey: Key.commandHotkey) }
     }
 
     static var commandModeEnabled: Bool {
-        get { defaults.object(forKey: Key.commandModeEnabled) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.commandModeEnabled, default: true) }
         set { defaults.set(newValue, forKey: Key.commandModeEnabled) }
     }
 
@@ -210,14 +204,14 @@ enum Settings {
     /// its own copy of this in SUEnableAutomaticChecks; this is the value
     /// the Settings toggle reads and writes.
     static var automaticUpdates: Bool {
-        get { defaults.object(forKey: Key.automaticUpdates) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.automaticUpdates, default: true) }
         set { defaults.set(newValue, forKey: Key.automaticUpdates) }
     }
 
     /// Append every dictation to the daily Markdown log (see
     /// DictationHistory). On by default: it stays on this Mac.
     static var saveHistory: Bool {
-        get { defaults.object(forKey: Key.saveHistory) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.saveHistory, default: true) }
         set { defaults.set(newValue, forKey: Key.saveHistory) }
     }
 
@@ -234,7 +228,7 @@ enum Settings {
     }
 
     static var soundCues: Bool {
-        get { defaults.object(forKey: Key.soundCues) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.soundCues, default: true) }
         set { defaults.set(newValue, forKey: Key.soundCues) }
     }
 
@@ -243,13 +237,13 @@ enum Settings {
     /// wake). Costs: the mic-in-use indicator stays on through the window,
     /// and Bluetooth headphones stay in call-quality audio until it expires.
     static var keepMicWarm: Bool {
-        get { defaults.object(forKey: Key.keepMicWarm) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.keepMicWarm, default: true) }
         set { defaults.set(newValue, forKey: Key.keepMicWarm) }
     }
 
     /// Show the raw text of finished chunks under the HUD while dictating.
     static var liveTranscript: Bool {
-        get { defaults.object(forKey: Key.liveTranscript) as? Bool ?? true }
+        get { loadBool(from: defaults, key: Key.liveTranscript, default: true) }
         set { defaults.set(newValue, forKey: Key.liveTranscript) }
     }
 
@@ -262,39 +256,15 @@ enum Settings {
     /// Screen origin (global bottom-left coordinates) the user dragged the
     /// recording HUD to; nil = default bottom-center placement.
     static var hudOrigin: CGPoint? {
-        get {
-            let parts = (defaults.string(forKey: Key.hudOrigin) ?? "")
-                .split(separator: ",")
-                .compactMap { Double($0) }
-            guard parts.count == 2 else { return nil }
-            return CGPoint(x: parts[0], y: parts[1])
-        }
-        set {
-            if let origin = newValue {
-                defaults.set("\(origin.x),\(origin.y)", forKey: Key.hudOrigin)
-            } else {
-                defaults.removeObject(forKey: Key.hudOrigin)
-            }
-        }
+        get { loadPoint(forKey: Key.hudOrigin) }
+        set { savePoint(newValue, forKey: Key.hudOrigin) }
     }
 
     /// Where the settings window was last dragged to, so reopening it puts
     /// it back. Same encoding as `hudOrigin`.
     static var settingsWindowOrigin: CGPoint? {
-        get {
-            let parts = (defaults.string(forKey: Key.settingsWindowOrigin) ?? "")
-                .split(separator: ",")
-                .compactMap { Double($0) }
-            guard parts.count == 2 else { return nil }
-            return CGPoint(x: parts[0], y: parts[1])
-        }
-        set {
-            if let origin = newValue {
-                defaults.set("\(origin.x),\(origin.y)", forKey: Key.settingsWindowOrigin)
-            } else {
-                defaults.removeObject(forKey: Key.settingsWindowOrigin)
-            }
-        }
+        get { loadPoint(forKey: Key.settingsWindowOrigin) }
+        set { savePoint(newValue, forKey: Key.settingsWindowOrigin) }
     }
 
     /// Raw value of the HudTheme drawn while dictating; see HudThemes.swift.
@@ -308,5 +278,37 @@ enum Settings {
     static var loginItemSetupDone: Bool {
         get { defaults.bool(forKey: Key.loginItemSetupDone) }
         set { defaults.set(newValue, forKey: Key.loginItemSetupDone) }
+    }
+
+    static func loadBool(from defaults: UserDefaults, key: String, default defaultValue: Bool) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? defaultValue
+    }
+
+    static func loadRawValue<T: RawRepresentable>(
+        from defaults: UserDefaults,
+        key: String,
+        default defaultValue: T
+    ) -> T where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? defaultValue
+    }
+
+    private static func loadKey(forKey key: String, default defaultValue: HotkeyManager.Key) -> HotkeyManager.Key {
+        loadRawValue(from: defaults, key: key, default: defaultValue)
+    }
+
+    private static func loadPoint(forKey key: String) -> CGPoint? {
+        let parts = (defaults.string(forKey: key) ?? "")
+            .split(separator: ",")
+            .compactMap { Double($0) }
+        guard parts.count == 2 else { return nil }
+        return CGPoint(x: parts[0], y: parts[1])
+    }
+
+    private static func savePoint(_ point: CGPoint?, forKey key: String) {
+        if let point {
+            defaults.set("\(point.x),\(point.y)", forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
     }
 }

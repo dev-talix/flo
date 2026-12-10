@@ -176,14 +176,14 @@ Required repository secrets:
 
 [The CodeQL workflow](../.github/workflows/codeql.yml) scans the weekly
 schedule and pull requests targeting main that change `Sources/`,
-`Package.swift`, or the workflow itself. A main push runs the scan only when
+`Package.swift`, `Package@swift-6.2.swift`, or the workflow itself. A main push runs the scan only when
 it changes those paths or `Package.resolved`, so release, docs, and test-only
 merges skip it. Lockfile-only PRs (Dependabot) skip the scan; the main push
 after merge covers them. A newer run cancels an older run for the same Git
 ref, so separate PRs do not cancel each other.
 
 SwiftPM resolves packages and builds the WhisperKit and FluidAudio dependency
-targets before CodeQL tracing starts. Sparkle arrives as a binary dependency.
+targets before CodeQL tracing starts (skipped on an exact dependency cache hit). Sparkle arrives as a binary dependency.
 The workflow saves the dependency cache at this point, before compiling
 LocalFlow. This lets a restored cache reuse dependencies while all app sources
 still compile between CodeQL initialization and analysis, even on an unchanged
@@ -192,8 +192,8 @@ rerun. Keep the dependency target list in sync with `Package.swift`.
 Cache keys include the OS, architecture, macOS version, Xcode and Swift versions,
 and the package manifest and lockfile. A dependency update may restore an older cache for
 the same toolchain; SwiftPM then resolves and rebuilds what changed. Toolchain
-changes start a fresh cache. The separate `codeql-deps-v3` namespace excludes
-older caches containing compiled app code. Do not move the save step after the
+changes start a fresh cache. The separate `codeql-deps-v4` namespace excludes
+older caches containing compiled app code or full FluidAudio traits. Do not move the save step after the
 app build or replace it with an action that saves at job completion. Only main
 pushes and scheduled runs save; PRs restore main's cache, because a PR-scoped
 cache can't be restored by any other ref.

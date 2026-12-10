@@ -48,27 +48,9 @@ struct DictationSessionContext {
     let styleProfile: AppStyleProfile
     let corrections: [(wrong: String, right: String)]
     let snippets: [(trigger: String, expansion: String)]
-    let literalFormatting: Bool
-    let ollamaModel: String
-    let incrementalCadence: IncrementalCadence
-
-    init(
-        cleanupEnabled: Bool,
-        styleProfile: AppStyleProfile,
-        corrections: [(wrong: String, right: String)],
-        snippets: [(trigger: String, expansion: String)],
-        literalFormatting: Bool = false,
-        ollamaModel: String = "",
-        incrementalCadence: IncrementalCadence = .whisper
-    ) {
-        self.cleanupEnabled = cleanupEnabled
-        self.styleProfile = styleProfile
-        self.corrections = corrections
-        self.snippets = snippets
-        self.literalFormatting = literalFormatting
-        self.ollamaModel = ollamaModel
-        self.incrementalCadence = incrementalCadence
-    }
+    var literalFormatting: Bool = false
+    var ollamaModel: String = ""
+    var incrementalCadence: IncrementalCadence = .whisper
 }
 
 enum DictationTranscriptionSegment: Equatable, Codable, Sendable {
@@ -123,6 +105,16 @@ enum DictationSessionOutcome: Equatable {
     case insufficientVoice(generation: Int)
     case emptyTranscript(generation: Int)
     case failed(generation: Int, message: String)
+
+    var generation: Int {
+        switch self {
+        case .finalTranscript(let generation, _),
+             .insufficientVoice(let generation),
+             .emptyTranscript(let generation),
+             .failed(let generation, _):
+            return generation
+        }
+    }
 }
 
 /// Owns the asynchronous lifetime of dictations after recording begins.
@@ -787,21 +779,19 @@ final class DictationSessionPipeline {
         session.cleanupDeadline = nil
         let status: DictationTrace.Status
         switch outcome {
-        case .finalTranscript: status = .success
-        case .insufficientVoice: status = .insufficientVoice
-        case .emptyTranscript: status = .empty
-        case .failed: status = .failed
-        }
-        switch outcome {
         case .finalTranscript(_, let text):
+            status = .success
             session.diagnostics?.record(.init(stage: "finalTranscript", text: text, status: status.rawValue))
             session.personalVoice?.setFinalTranscript(text)
-        case .failed(_, let message):
-            session.diagnostics?.record(.init(stage: "outcome", text: message, status: status.rawValue))
         case .insufficientVoice:
+            status = .insufficientVoice
             session.diagnostics?.record(.init(stage: "outcome", status: "cancelled"))
         case .emptyTranscript:
+            status = .empty
             session.diagnostics?.record(.init(stage: "outcome", status: status.rawValue))
+        case .failed(_, let message):
+            status = .failed
+            session.diagnostics?.record(.init(stage: "outcome", text: message, status: status.rawValue))
         }
         session.personalVoice?.finish(status: status == .insufficientVoice ? "cancelled" : status.rawValue)
         session.trace?.record(.resultReady, status: status)
@@ -851,34 +841,35 @@ final class DictationSessionPipeline {
         let diagnostics = request.segment == .preview ? nil : session.diagnostics
         diagnostics?.record(.init(stage: "transcriptionRequest", segment: request.segment, sampleCount: request.samples.count))
         session.trace?.record(.transcriptionRequested, fields: [.samples: Double(request.samples.count)], segment: request.segment)
+        func recordOutcome(traceStatus: DictationTrace.Status, diagnosticText: String, diagnosticStatus: String) {
+            let abandoned = Task.isCancelled || !isCurrent(session)
+            session.trace?.record(.transcriptionFinished, status: abandoned ? .cancelled : traceStatus)
+            if !abandoned {
+                diagnostics?.record(.init(stage: "transcriptionResult", text: diagnosticText,
+                                          status: diagnosticStatus, segment: request.segment))
+            }
+        }
         do {
             let text = try await DictationTrace.$current.withValue(session.trace) {
                 try await DictationDiagnosticStore.Recording.$current.withValue(diagnostics) {
                     try await transcribe(request)
                 }
             }
-            let abandoned = Task.isCancelled || !isCurrent(session)
-            session.trace?.record(.transcriptionFinished, status: abandoned ? .cancelled : (text.isEmpty ? .empty : .success))
-            if !abandoned {
-                diagnostics?.record(.init(stage: "transcriptionResult", text: text,
-                                          status: text.isEmpty ? "empty" : "success", segment: request.segment))
-            }
+            recordOutcome(
+                traceStatus: text.isEmpty ? .empty : .success,
+                diagnosticText: text,
+                diagnosticStatus: text.isEmpty ? "empty" : "success"
+            )
             return text
         } catch Transcriber.TranscriberError.noSpeech {
-            let abandoned = Task.isCancelled || !isCurrent(session)
-            session.trace?.record(.transcriptionFinished, status: abandoned ? .cancelled : .insufficientVoice)
-            if !abandoned {
-                diagnostics?.record(.init(stage: "transcriptionResult", text: "",
-                                          status: "insufficientVoice", segment: request.segment))
-            }
+            recordOutcome(traceStatus: .insufficientVoice, diagnosticText: "", diagnosticStatus: "insufficientVoice")
             throw Transcriber.TranscriberError.noSpeech
         } catch {
-            let abandoned = Task.isCancelled || !isCurrent(session)
-            session.trace?.record(.transcriptionFinished, status: abandoned || error is CancellationError ? .cancelled : .failed)
-            if !abandoned {
-                diagnostics?.record(.init(stage: "transcriptionResult", text: error.localizedDescription,
-                                          status: "failed", segment: request.segment))
-            }
+            recordOutcome(
+                traceStatus: error is CancellationError ? .cancelled : .failed,
+                diagnosticText: error.localizedDescription,
+                diagnosticStatus: "failed"
+            )
             throw error
         }
     }

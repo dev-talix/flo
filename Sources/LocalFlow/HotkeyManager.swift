@@ -84,9 +84,7 @@ final class HotkeyManager {
     /// events entirely (sleep/wake, TCC churn) — the owner should restart it.
     var onTapDied: (() -> Void)?
 
-    private var tap: CFMachPort?
-    private var tapThread: Thread?
-    private var tapRunLoop: CFRunLoop?
+    private var tapHost: EventTapThread?
     // Touched only on the tap run loop (see performOnTapRunLoop).
     private var isDown = false
     private var tapKey: Key = .rightOption
@@ -103,12 +101,11 @@ final class HotkeyManager {
     /// tap-side state above may be touched once the tap is up. Runs inline
     /// when no tap thread exists yet.
     private func performOnTapRunLoop(_ block: @escaping () -> Void) {
-        guard let tapRunLoop else {
+        guard let tapHost else {
             block()
             return
         }
-        CFRunLoopPerformBlock(tapRunLoop, CFRunLoopMode.commonModes.rawValue, block)
-        CFRunLoopWakeUp(tapRunLoop)
+        tapHost.perform(block)
     }
 
     /// Marks our self-test event so the callback can recognize it. Unique
@@ -170,53 +167,27 @@ final class HotkeyManager {
     }
 
     private func createTap(_ option: CGEventTapOptions) -> Bool {
-        let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
-        let callback: CGEventTapCallBack = { _, type, event, refcon in
-            guard let refcon else { return Unmanaged.passUnretained(event) }
-            let manager = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
-            // Consume our own health probes (active tap only — a listen-only
-            // tap's return value is ignored) so the synthetic flagsChanged
-            // never reaches other apps.
-            let isProbe = manager.handle(type: type, event: event)
-            return isProbe ? nil : Unmanaged.passUnretained(event)
-        }
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: option,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return false }
-        self.tap = tap
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-
-        // The tap gets a dedicated thread. On the main run loop, any
-        // main-thread stall (audio engine spin-up, model work, menu
-        // tracking, a TCC prompt) delays event delivery for the whole
-        // system until macOS kills the tap by timeout.
-        let ready = DispatchSemaphore(value: 0)
-        let thread = Thread { [weak self] in
-            if let self {
-                self.tapRunLoop = CFRunLoopGetCurrent()
-                self.threadTap = tap
-                self.tapKey = self._key // _key can't change until start() returns
+        let initialKey = _key // _key can't change until start() returns
+        guard let host = EventTapThread(
+            name: "LocalFlow.HotkeyTap",
+            option: option,
+            eventsOfInterest: CGEventMask(1 << CGEventType.flagsChanged.rawValue),
+            initiallyEnabled: true,
+            onRunLoopStart: { [weak self] in
+                guard let self else { return }
                 // Own the initial hold state instead of relying on a previous
                 // tap's teardown having completed within its bounded wait.
+                self.tapKey = initialKey
                 self.isDown = false
+            },
+            handler: { [weak self] type, event, tap in
+                guard let self else { return false }
+                self.threadTap = tap
+                return self.handle(type: type, event: event)
             }
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            ready.signal()
-            CFRunLoopRun()
-        }
-        thread.name = "LocalFlow.HotkeyTap"
-        thread.qualityOfService = .userInteractive
-        thread.start()
-        ready.wait()
-        tapThread = thread
+        ) else { return false }
+        host.perform { [weak self] in self?.threadTap = host.tap }
+        tapHost = host
         return true
     }
 
@@ -252,7 +223,7 @@ final class HotkeyManager {
     }
 
     private func checkHealth() {
-        guard let tap else { return }
+        guard let tap = tapHost?.tap else { return }
         // Catches a disable where the disable event itself never reached the
         // callback (the in-callback re-enable can't run if nothing arrives).
         if !CGEvent.tapIsEnabled(tap: tap) {
@@ -267,7 +238,7 @@ final class HotkeyManager {
         probeSeen = false
         postProbe()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self, self.tap != nil, generation == self.startGeneration else { return }
+            guard let self, self.tapHost != nil, generation == self.startGeneration else { return }
             if self.probeSeen {
                 self.missedProbes = 0
                 return
@@ -294,38 +265,21 @@ final class HotkeyManager {
         watchdog = nil
         missedProbes = 0
         probeSeen = false
-        let tap = self.tap
-        self.tap = nil
-        self.tapThread = nil
-        guard let runLoop = tapRunLoop else {
+        guard let host = tapHost else {
             isDown = false
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                CFMachPortInvalidate(tap)
-            }
             return
         }
-        tapRunLoop = nil
+        tapHost = nil
         // Tear down on the tap run loop so the callback never races the
-        // resets. Normally invalidation completes before start() installs a
-        // replacement. The identity guard also makes a late teardown safe if
+        // resets. The identity guard also makes a late teardown safe if
         // the old run loop is wedged long enough for the bounded wait to end.
-        let stopped = DispatchSemaphore(value: 0)
-        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
-            if let self, let tap, self.threadTap === tap {
+        let tap = host.tap
+        if !host.stop(timeout: 1, beforeInvalidate: { [weak self] in
+            if let self, self.threadTap === tap {
                 self.isDown = false
                 self.threadTap = nil
             }
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                // Invalidating the port also invalidates its run loop source.
-                CFMachPortInvalidate(tap)
-            }
-            CFRunLoopStop(CFRunLoopGetCurrent())
-            stopped.signal()
-        }
-        CFRunLoopWakeUp(runLoop)
-        if stopped.wait(timeout: .now() + 1) == .timedOut {
+        }) {
             DiagLog.log("timed out waiting for old event tap teardown")
         }
     }

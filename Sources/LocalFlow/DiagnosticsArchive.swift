@@ -14,7 +14,7 @@ struct DiagnosticsArchive {
 
     func recover(log: URL, recordings: URL, now: Date = Date()) throws {
         try prune(now: now)
-        try createDirectory()
+        try PrivateStorage.createPrivateDirectory(at: directory)
         let marker = directory.appendingPathComponent("migration-v1")
         if FileManager.default.fileExists(atPath: log.path) {
             try merge(DiagnosticsSnapshot.parse(String(contentsOf: log, encoding: .utf8)), now: now)
@@ -39,32 +39,25 @@ struct DiagnosticsArchive {
     func record(_ event: DictationTrace.Event, environment: String, now: Date = Date()) throws {
         guard isRetained(event.startedAt, now: now),
               let safeEvent = DiagnosticsSnapshot.sanitized(event) else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        let encoder = PrivateStorage.iso8601Encoder()
         let json = String(decoding: try encoder.encode(safeEvent), as: UTF8.self)
         let trace = DiagnosticsSnapshot.Trace(id: event.traceID, events: [safeEvent], environment: [:])
         let url = traceURL(trace)
         let line = "0 0 timing " + json + "\n"
         if FileManager.default.fileExists(atPath: url.path) {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(("\n" + line).utf8))
+            try PrivateStorage.append(Data(("\n" + line).utf8), to: url)
         } else {
-            try createDirectory()
+            try PrivateStorage.createPrivateDirectory(at: directory)
             let environment = DiagnosticsSnapshot.sanitizedEnvironment(environment)
             let header = "0 0 timing_environment " + String(decoding: try encoder.encode(environment), as: UTF8.self) + "\n"
-            try Data((header + line).utf8).write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try PrivateStorage.writePrivateAtomically(Data((header + line).utf8), to: url)
         }
     }
 
     /// Migration and live writes share deduplication and the content whitelist.
     func merge(_ snapshot: DiagnosticsSnapshot, now: Date = Date()) throws {
-        try createDirectory()
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
+        try PrivateStorage.createPrivateDirectory(at: directory)
+        let encoder = PrivateStorage.iso8601Encoder(formatting: [.sortedKeys])
         for trace in snapshot.traces where isRetained(trace.startedAt, now: now) {
             let url = traceURL(trace)
             let existing = try DiagnosticsSnapshot.read(from: url, maximumBytes: Int.max).traces.first
@@ -76,8 +69,7 @@ struct DiagnosticsArchive {
             for event in events.values.sorted(by: { $0.ordinal < $1.ordinal }) {
                 text += "0 0 timing " + String(decoding: try encoder.encode(event), as: UTF8.self) + "\n"
             }
-            try Data(text.utf8).write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try PrivateStorage.writePrivateAtomically(Data(text.utf8), to: url)
         }
     }
 
@@ -96,14 +88,10 @@ struct DiagnosticsArchive {
     }
 
     private func traceFiles() throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])
-            .filter {
-                guard $0.pathExtension == "log" else { return false }
-                let values = try $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                return values.isRegularFile == true && values.isSymbolicLink != true
-            }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        try PrivateStorage.nonSymlinkContents(of: directory, keys: [.isRegularFileKey]) { url, values in
+            url.pathExtension == "log" && values.isRegularFile == true
+        }
+        .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
     func prune(now: Date = Date()) throws {
@@ -142,11 +130,7 @@ struct DiagnosticsArchive {
             try? handle.close()
             throw error
         }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: destination)
-        }
+        try PrivateStorage.publishAtomically(temporary: temporary, to: destination)
     }
 
     private func isRetained(_ date: Date, now: Date) -> Bool {
@@ -157,10 +141,5 @@ struct DiagnosticsArchive {
     private func traceURL(_ trace: DiagnosticsSnapshot.Trace) -> URL {
         let name = String(format: "%020.0f", floor(trace.startedAt.timeIntervalSince1970)) + "-" + trace.id.uuidString + ".log"
         return directory.appendingPathComponent(name)
-    }
-
-    private func createDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
     }
 }

@@ -249,12 +249,7 @@ struct PersonalVoicePane: View {
 
     private func openFolder() {
         do {
-            try FileManager.default.createDirectory(
-                at: PersonalVoiceStore.folder,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            errorMessage = NSWorkspace.shared.open(PersonalVoiceStore.folder)
+            errorMessage = try PrivateStorage.openPrivateFolder(PersonalVoiceStore.folder)
                 ? nil : "Couldn't open the personal voice folder."
         } catch {
             errorMessage = error.localizedDescription

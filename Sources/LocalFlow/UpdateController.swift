@@ -107,16 +107,14 @@ final class UpdateController: NSObject {
     /// Menu action. Always shows UI, even when the background check is off.
     @objc func checkForUpdates(_ sender: Any?) {
         guard let updater else {
-            let alert = NSAlert()
-            alert.messageText = "Updates aren't available in this build"
-            alert.informativeText = """
-            Automatic updates only work in the signed release build. This copy \
-            was built locally, so install new versions with make-app.sh or from \
-            the GitHub releases page.
-            """
-            alert.addButton(withTitle: "OK")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+            PrivateStorage.presentAlert(
+                title: "Updates aren't available in this build",
+                message: """
+                Automatic updates only work in the signed release build. This copy \
+                was built locally, so install new versions with make-app.sh or from \
+                the GitHub releases page.
+                """
+            )
             return
         }
         let sparkleUpdater = updater.updater
@@ -129,20 +127,16 @@ final class UpdateController: NSObject {
             updater.checkForUpdates(sender)
         case .busy:
             DiagLog.log("manual update check unavailable (sessionInProgress=1)")
-            let alert = NSAlert()
-            alert.messageText = "An update check is already in progress"
-            alert.informativeText = "Flo's updater is busy. Try again in a moment."
-            alert.addButton(withTitle: "OK")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+            PrivateStorage.presentAlert(
+                title: "An update check is already in progress",
+                message: "Flo's updater is busy. Try again in a moment."
+            )
         case .unavailable:
             DiagLog.log("manual update check unavailable (sessionInProgress=0)")
-            let alert = NSAlert()
-            alert.messageText = "Unable to check for updates"
-            alert.informativeText = "Flo's updater is not ready. Restart the app and try again."
-            alert.addButton(withTitle: "OK")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+            PrivateStorage.presentAlert(
+                title: "Unable to check for updates",
+                message: "Flo's updater is not ready. Restart the app and try again."
+            )
         }
     }
 

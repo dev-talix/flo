@@ -656,6 +656,7 @@ reset_publication_fixture() {
         'set -euo pipefail' \
         'case "$*" in' \
         '  "api --paginate "*) exit 0 ;;' \
+        '  *"--json isDraft,targetCommitish,assets"*) printf "{\"isDraft\":true,\"targetCommitish\":\"%s\",\"assets\":[{\"name\":\"Flo-%s.dmg\"},{\"name\":\"Flo-%s.zip\"},{\"name\":\"SHA256SUMS.txt\"},{\"name\":\"appcast.xml\"},{\"name\":\"setup-s1-mini.sh\"}]}\n" "$COMMIT_SHA" "$APP_VERSION" "$APP_VERSION" ;;' \
         '  *"--json isDraft"*) printf "true\\n" ;;' \
         '  *"--json targetCommitish"*) printf "%s\\n" "$COMMIT_SHA" ;;' \
         '  *"--json assets"*) printf "%s\\n" "Flo-${APP_VERSION}.dmg" "Flo-${APP_VERSION}.zip" "SHA256SUMS.txt" "appcast.xml" "setup-s1-mini.sh" ;;' \

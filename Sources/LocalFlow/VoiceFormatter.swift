@@ -294,10 +294,6 @@ enum VoiceFormatter {
         return ordinalValues[String(last)] ?? Int(last)
     }
 
-    static func autoNumberLists(_ text: String) -> String {
-        autoNumberLists([.transcript(text)]).map(\.text).joined()
-    }
-
     private static func autoNumberLists(_ parts: [Snippets.Part]) -> [Snippets.Part] {
         // Source text supplies consumed punctuation and trigger length without
         // placing expansions or placeholder tokens in the parser's input.

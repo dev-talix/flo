@@ -169,11 +169,7 @@ final class DictationDelivery {
     }
 
     private func finish(_ outcome: DictationSessionOutcome) {
-        let generation: Int
-        switch outcome {
-        case .finalTranscript(let value, _), .emptyTranscript(let value),
-             .failed(let value, _), .insufficientVoice(let value): generation = value
-        }
+        let generation = outcome.generation
         guard let completed = pending.removeValue(forKey: generation) else { return }
         configurations.removeValue(forKey: generation)
         if let sequence = completed.sequence { generationsBySequence.removeValue(forKey: sequence) }
