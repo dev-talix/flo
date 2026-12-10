@@ -307,6 +307,571 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(ascii.map(\.count), [3, 3, 2])
         XCTAssertEqual(ascii.flatMap { $0 }, Array("abcdefgh".utf16))
     }
+
+    // MARK: - Direct Accessibility insertion
+
+    @MainActor
+    func testDirectInsertSuccessSkipsClipboardAndInvokesCallbacksImmediately() {
+        let board = MemoryClipboard()
+        board.setString("user clipboard", forType: .string)
+        let initialChangeCount = board.changeCount
+        board.onSnapshot = { XCTFail("Direct insertion must not snapshot the clipboard") }
+
+        let events = TraceEvents()
+        let trace = DictationTrace(sink: { events.append($0) })
+        var callbackOrder: [String] = []
+        var insertedPayloads: [(String, TextInjector.CommandTarget?)] = []
+        var results: [TextInjector.InjectionResult] = []
+
+        DictationTrace.$current.withValue(trace) {
+            TextInjector.inject(
+                "hello direct",
+                pasteboard: board,
+                isSecureInputEnabled: { false },
+                postPaste: { XCTFail("Direct insertion must not post Cmd+V"); return false },
+                schedule: { _, _ in XCTFail("Direct insertion must not schedule clipboard restore") },
+                directInsert: { text, target in
+                    insertedPayloads.append((text, target))
+                    return true
+                },
+                onReadyForNext: { callbackOrder.append("ready") },
+                onDispatch: { callbackOrder.append("dispatch") },
+                completion: { result in
+                    callbackOrder.append("completion")
+                    results.append(result)
+                }
+            )
+        }
+
+        XCTAssertEqual(insertedPayloads.count, 1)
+        XCTAssertEqual(insertedPayloads[0].0, "hello direct")
+        XCTAssertNil(insertedPayloads[0].1)
+        XCTAssertEqual(results, [.dispatched])
+        XCTAssertEqual(callbackOrder, ["dispatch", "completion", "ready"])
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+        XCTAssertNil(board.receipt)
+        XCTAssertEqual(board.string(forType: .string), "user clipboard")
+        XCTAssertFalse(TextInjector.isAwaitingPasteboardRead)
+        XCTAssertEqual(events.events.map(\.name), [.accessibilityDispatched])
+        XCTAssertEqual(events.events.first?.status, .success)
+    }
+
+    @MainActor
+    func testDirectInsertFallbackUsesClipboardAndCmdV() throws {
+        let harness = PasteHarness(test: self)
+        var directAttempts: [String] = []
+
+        harness.inject("fallback text", directInsert: { text, _ in
+            directAttempts.append(text)
+            return false
+        })
+
+        XCTAssertEqual(directAttempts, ["fallback text"])
+        XCTAssertEqual(harness.board.string(forType: .string), "fallback text")
+        XCTAssertEqual(harness.scheduled.map(\.delay), [10, 2.5])
+        try XCTUnwrap(harness.scheduled.last).work.perform()
+
+        XCTAssertEqual(harness.board.string(forType: .string), "user clipboard")
+        XCTAssertEqual(harness.results, [.dispatched])
+        XCTAssertEqual(harness.names, [.pasteDispatched, .pasteboardRead, .clipboardWindowResolved])
+    }
+
+    @MainActor
+    func testDirectInsertIsSkippedWhileAwaitingPasteboardRead() throws {
+        let harness = PasteHarness(test: self)
+        harness.inject("first")
+        XCTAssertTrue(TextInjector.isAwaitingPasteboardRead)
+
+        harness.inject("second", directInsert: { _, _ in
+            XCTFail("Direct AX insertion must not run while awaiting a pasteboard read")
+            return true
+        })
+
+        XCTAssertEqual(harness.board.string(forType: .string), "second")
+        try XCTUnwrap(harness.scheduled.last).work.perform()
+        XCTAssertEqual(harness.board.string(forType: .string), "user clipboard")
+        XCTAssertEqual(harness.results, [.dispatched, .dispatched])
+    }
+
+    @MainActor
+    func testDirectInsertDuringEarlierRestoreWindowPreservesPendingRestore() throws {
+        let harness = PasteHarness(test: self)
+        harness.inject("first via clipboard")
+        XCTAssertEqual(harness.board.string(forType: .string), "first via clipboard")
+        XCTAssertFalse(TextInjector.isAwaitingPasteboardRead)
+        let firstRestore = try XCTUnwrap(harness.scheduled.last)
+        let changeCountBeforeDirect = harness.board.changeCount
+
+        var directTexts: [String] = []
+        harness.inject("second via ax", directInsert: { text, _ in
+            directTexts.append(text)
+            return true
+        })
+
+        XCTAssertEqual(directTexts, ["second via ax"])
+        XCTAssertEqual(harness.results, [.dispatched])
+        XCTAssertFalse(firstRestore.work.isCancelled)
+        XCTAssertEqual(harness.board.changeCount, changeCountBeforeDirect)
+
+        firstRestore.work.perform()
+        XCTAssertEqual(harness.board.string(forType: .string), "user clipboard")
+        XCTAssertEqual(harness.results, [.dispatched, .dispatched])
+    }
+
+    @MainActor
+    func testCommandTargetValidationFailurePreventsDirectInsert() {
+        let board = MemoryClipboard()
+        board.setString("user clipboard", forType: .string)
+        let initialChangeCount = board.changeCount
+        board.onSnapshot = { XCTFail("Invalid command target must not snapshot clipboard") }
+
+        let target = makeCommandTarget()
+        var results: [TextInjector.InjectionResult] = []
+        var dispatchCount = 0
+        var readyCount = 0
+
+        TextInjector.inject(
+            "rewritten",
+            pasteboard: board,
+            target: target,
+            validateTarget: { _ in false },
+            isSecureInputEnabled: { false },
+            postPaste: { XCTFail("Invalid target must not post Cmd+V"); return false },
+            directInsert: { _, _ in
+                XCTFail("Direct insertion must not run when target validation fails")
+                return true
+            },
+            onReadyForNext: { readyCount += 1 },
+            onDispatch: { dispatchCount += 1 },
+            completion: { results.append($0) }
+        )
+
+        XCTAssertEqual(results, [.targetChanged])
+        XCTAssertEqual(dispatchCount, 0)
+        XCTAssertEqual(readyCount, 1)
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+        XCTAssertEqual(board.string(forType: .string), "user clipboard")
+    }
+
+    @MainActor
+    func testValidCommandTargetUsesDirectInsertWithoutClipboard() {
+        let board = MemoryClipboard()
+        board.setString("user clipboard", forType: .string)
+        board.onSnapshot = { XCTFail("Direct insertion must not snapshot clipboard") }
+
+        let target = makeCommandTarget()
+        var receivedTarget: TextInjector.CommandTarget?
+        var results: [TextInjector.InjectionResult] = []
+        var dispatchCount = 0
+        var readyCount = 0
+
+        TextInjector.inject(
+            "rewritten",
+            pasteboard: board,
+            target: target,
+            validateTarget: { $0 == target },
+            isSecureInputEnabled: { false },
+            postPaste: { XCTFail("Direct insertion must not post Cmd+V"); return false },
+            directInsert: { text, candidate in
+                XCTAssertEqual(text, "rewritten")
+                receivedTarget = candidate
+                return true
+            },
+            onReadyForNext: { readyCount += 1 },
+            onDispatch: { dispatchCount += 1 },
+            completion: { results.append($0) }
+        )
+
+        XCTAssertEqual(receivedTarget, target)
+        XCTAssertEqual(results, [.dispatched])
+        XCTAssertEqual(dispatchCount, 1)
+        XCTAssertEqual(readyCount, 1)
+        XCTAssertEqual(board.string(forType: .string), "user clipboard")
+    }
+
+    @MainActor
+    func testCommandTargetFallbackRevalidatesAfterSnapshot() {
+        let board = MemoryClipboard()
+        board.setString("user clipboard", forType: .string)
+        let initialChangeCount = board.changeCount
+
+        let target = makeCommandTarget()
+        var targetStillValid = true
+        board.onSnapshot = { targetStillValid = false }
+
+        var directAttempts = 0
+        var results: [TextInjector.InjectionResult] = []
+        var readyCount = 0
+
+        TextInjector.inject(
+            "rewritten",
+            pasteboard: board,
+            target: target,
+            validateTarget: { _ in targetStillValid },
+            isSecureInputEnabled: { false },
+            postPaste: { XCTFail("Changed target during snapshot must not paste"); return false },
+            directInsert: { _, _ in
+                directAttempts += 1
+                return false
+            },
+            onReadyForNext: { readyCount += 1 },
+            completion: { results.append($0) }
+        )
+
+        XCTAssertEqual(directAttempts, 1)
+        XCTAssertEqual(results, [.targetChanged])
+        XCTAssertEqual(readyCount, 1)
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+    }
+
+    @MainActor
+    func testSecureInputBypassesDirectInsertForDictationAndCommands() {
+        let board = MemoryClipboard()
+        board.setString("user clipboard", forType: .string)
+        let initialChangeCount = board.changeCount
+
+        var typedTexts: [String] = []
+        var dictationResults: [TextInjector.InjectionResult] = []
+        var dispatchCount = 0
+        var readyCount = 0
+
+        TextInjector.inject(
+            "secret text",
+            pasteboard: board,
+            isSecureInputEnabled: { true },
+            postPaste: { XCTFail("Secure input must not paste"); return false },
+            typeText: { text, finish in
+                typedTexts.append(text)
+                finish(true)
+            },
+            directInsert: { _, _ in
+                XCTFail("Secure input must bypass direct AX insertion")
+                return true
+            },
+            onReadyForNext: { readyCount += 1 },
+            onDispatch: { dispatchCount += 1 },
+            completion: { dictationResults.append($0) }
+        )
+
+        XCTAssertEqual(typedTexts, ["secret text"])
+        XCTAssertEqual(dictationResults, [.dispatched])
+        XCTAssertEqual(dispatchCount, 1)
+        XCTAssertEqual(readyCount, 1)
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+
+        // Command with target under Secure Input rejects with .targetChanged without directInsert or typeText.
+        let target = makeCommandTarget()
+        var commandResults: [TextInjector.InjectionResult] = []
+        var commandReadyCount = 0
+
+        TextInjector.inject(
+            "secret command",
+            pasteboard: board,
+            target: target,
+            validateTarget: { _ in XCTFail("Secure command must reject before target validation"); return true },
+            isSecureInputEnabled: { true },
+            postPaste: { XCTFail("Secure command must not paste"); return false },
+            typeText: { _, _ in XCTFail("Secure command must not type") },
+            directInsert: { _, _ in XCTFail("Secure command must not direct-insert"); return true },
+            onReadyForNext: { commandReadyCount += 1 },
+            completion: { commandResults.append($0) }
+        )
+
+        XCTAssertEqual(commandResults, [.targetChanged])
+        XCTAssertEqual(commandReadyCount, 1)
+        XCTAssertEqual(board.changeCount, initialChangeCount)
+    }
+
+    @MainActor
+    func testSupportsDirectAccessibilityInsertFiltersRolesSubrolesAndSettability() {
+        XCTAssertTrue(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextFieldRole, subrole: nil, isSelectedTextSettable: true))
+        XCTAssertTrue(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextAreaRole, subrole: nil, isSelectedTextSettable: true))
+        XCTAssertTrue(TextInjector.supportsDirectAccessibilityInsert(role: kAXComboBoxRole, subrole: nil, isSelectedTextSettable: true))
+        XCTAssertTrue(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextFieldRole, subrole: "AXSearchField", isSelectedTextSettable: true))
+
+        // Reject secure password fields regardless of role.
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextFieldRole, subrole: "AXSecureTextField", isSelectedTextSettable: true))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextAreaRole, subrole: "AXSecureTextField", isSelectedTextSettable: true))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXComboBoxRole, subrole: "AXSecureTextField", isSelectedTextSettable: true))
+
+        // Reject non-text roles.
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: "AXWebArea", subrole: nil, isSelectedTextSettable: true))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXButtonRole, subrole: nil, isSelectedTextSettable: true))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXStaticTextRole, subrole: nil, isSelectedTextSettable: true))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: nil, subrole: nil, isSelectedTextSettable: true))
+
+        // Reject non-settable AXSelectedText.
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextFieldRole, subrole: nil, isSelectedTextSettable: false))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXTextAreaRole, subrole: nil, isSelectedTextSettable: false))
+        XCTAssertFalse(TextInjector.supportsDirectAccessibilityInsert(role: kAXComboBoxRole, subrole: nil, isSelectedTextSettable: false))
+    }
+
+    @MainActor
+    func testTryDirectAccessibilityInsertHonorsRoleSubroleSettableAndTargetElement() {
+        let app = AXUIElementCreateApplication(200)
+        let focused = AXUIElementCreateApplication(201)
+
+        // Succeeds for each native editable role when AXSelectedText is settable and subrole is absent/non-secure.
+        for (role, subroleResult) in [
+            (kAXTextAreaRole, (AXError.noValue, nil as CFTypeRef?)),
+            (kAXTextFieldRole, (AXError.attributeUnsupported, nil as CFTypeRef?)),
+            (kAXComboBoxRole, (AXError.success, "AXComboBoxSubrole" as CFTypeRef?)),
+        ] {
+            var written: (AXUIElement, String, String)?
+            let inserted = TextInjector.tryDirectAccessibilityInsert(
+                "hello",
+                isSecureInputEnabled: { false },
+                focusedApplication: { app },
+                readAttribute: { element, attribute in
+                    switch attribute as String {
+                    case kAXFocusedUIElementAttribute:
+                        XCTAssertTrue(CFEqual(element, app))
+                        return (.success, focused)
+                    case kAXRoleAttribute:
+                        XCTAssertTrue(CFEqual(element, focused))
+                        return (.success, role as CFString)
+                    case kAXSubroleAttribute:
+                        return subroleResult
+                    default:
+                        return (.attributeUnsupported, nil)
+                    }
+                },
+                isAttributeSettable: { element, attribute in
+                    XCTAssertTrue(CFEqual(element, focused))
+                    XCTAssertEqual(attribute as String, kAXSelectedTextAttribute)
+                    return (.success, true)
+                },
+                writeAttribute: { element, attribute, value in
+                    written = (element, attribute as String, value as? String ?? "")
+                    return .success
+                }
+            )
+            XCTAssertTrue(inserted, "Expected direct insert to succeed for \(role)")
+            XCTAssertTrue(written.map { CFEqual($0.0, focused) } ?? false)
+            XCTAssertEqual(written?.1, kAXSelectedTextAttribute)
+            XCTAssertEqual(written?.2, "hello")
+        }
+
+        // Uses validated target.element directly without re-querying frontmost app or focus.
+        let target = makeCommandTarget()
+        var targetWrittenElement: AXUIElement?
+        let targetInserted = TextInjector.tryDirectAccessibilityInsert(
+            "replacement",
+            target: target,
+            isSecureInputEnabled: { false },
+            focusedApplication: { XCTFail("Should use target.element directly"); return nil },
+            readAttribute: { element, attribute in
+                XCTAssertTrue(CFEqual(element, target.element))
+                switch attribute as String {
+                case kAXRoleAttribute: return (.success, kAXTextAreaRole as CFString)
+                case kAXSubroleAttribute: return (.noValue, nil)
+                default: XCTFail("Unexpected attribute read: \(attribute)"); return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in (.success, true) },
+            writeAttribute: { element, _, value in
+                targetWrittenElement = element
+                XCTAssertEqual(value as? String, "replacement")
+                return .success
+            }
+        )
+        XCTAssertTrue(targetInserted)
+        XCTAssertTrue(targetWrittenElement.map { CFEqual($0, target.element) } ?? false)
+    }
+
+    @MainActor
+    func testTryDirectAccessibilityInsertRejectsUnsafeOrUnsupportedControls() {
+        let app = AXUIElementCreateApplication(300)
+        let focused = AXUIElementCreateApplication(301)
+
+        // Secure Input blocks all AX reads/writes.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { true },
+            focusedApplication: { XCTFail("Must not query app under Secure Input"); return nil },
+            readAttribute: { _, _ in XCTFail("Must not read AX under Secure Input"); return (.failure, nil) },
+            isAttributeSettable: { _, _ in XCTFail("Must not check settable under Secure Input"); return (.failure, false) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write AX under Secure Input"); return .failure }
+        ))
+
+        // AXSecureTextField subrole is rejected before settable check or write.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { app },
+            readAttribute: { _, attribute in
+                switch attribute as String {
+                case kAXFocusedUIElementAttribute: return (.success, focused)
+                case kAXRoleAttribute: return (.success, kAXTextFieldRole as CFString)
+                case kAXSubroleAttribute: return (.success, "AXSecureTextField" as CFString)
+                default: return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in XCTFail("Must not check settable on secure text field"); return (.success, true) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write to secure text field"); return .success }
+        ))
+
+        // Non-text role (AXWebArea) short-circuits before subrole, settable, or write.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { app },
+            readAttribute: { _, attribute in
+                switch attribute as String {
+                case kAXFocusedUIElementAttribute: return (.success, focused)
+                case kAXRoleAttribute: return (.success, "AXWebArea" as CFString)
+                default: XCTFail("Should short-circuit after non-text role"); return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in XCTFail("Must not check settable on AXWebArea"); return (.success, true) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write to AXWebArea"); return .success }
+        ))
+
+        // Subrole IPC failure fails safe without writing.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { app },
+            readAttribute: { _, attribute in
+                switch attribute as String {
+                case kAXFocusedUIElementAttribute: return (.success, focused)
+                case kAXRoleAttribute: return (.success, kAXTextFieldRole as CFString)
+                case kAXSubroleAttribute: return (.cannotComplete, nil)
+                default: return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in XCTFail("Must not proceed after subrole error"); return (.success, true) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write after subrole error"); return .success }
+        ))
+
+        // Non-settable AXSelectedText returns false without writing.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { app },
+            readAttribute: { _, attribute in
+                switch attribute as String {
+                case kAXFocusedUIElementAttribute: return (.success, focused)
+                case kAXRoleAttribute: return (.success, kAXTextAreaRole as CFString)
+                case kAXSubroleAttribute: return (.noValue, nil)
+                default: return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in (.success, false) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write when not settable"); return .success }
+        ))
+
+        // Write error returns false so caller can fall back to Cmd+V.
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { app },
+            readAttribute: { _, attribute in
+                switch attribute as String {
+                case kAXFocusedUIElementAttribute: return (.success, focused)
+                case kAXRoleAttribute: return (.success, kAXTextAreaRole as CFString)
+                case kAXSubroleAttribute: return (.noValue, nil)
+                default: return (.attributeUnsupported, nil)
+                }
+            },
+            isAttributeSettable: { _, _ in (.success, true) },
+            writeAttribute: { _, _, _ in .cannotComplete }
+        ))
+
+        // Awaiting pasteboard read refuses AX calls completely.
+        let harness = PasteHarness(test: self)
+        harness.inject("pending clipboard")
+        XCTAssertTrue(TextInjector.isAwaitingPasteboardRead)
+        XCTAssertFalse(TextInjector.tryDirectAccessibilityInsert(
+            "nope",
+            isSecureInputEnabled: { false },
+            focusedApplication: { XCTFail("Must not call AX while awaiting pasteboard read"); return nil },
+            readAttribute: { _, _ in XCTFail("Must not read AX while awaiting pasteboard read"); return (.failure, nil) },
+            isAttributeSettable: { _, _ in XCTFail("Must not check settable while awaiting pasteboard read"); return (.failure, false) },
+            writeAttribute: { _, _, _ in XCTFail("Must not write AX while awaiting pasteboard read"); return .failure }
+        ))
+    }
+
+    // MARK: - Bounded clipboard snapshotting
+
+    @MainActor
+    func testBoundedSnapshotItemsPreservesNormalItemsAndRepresentations() throws {
+        XCTAssertEqual(NSPasteboard.maxSnapshotBytes, 25 * 1024 * 1024)
+
+        let empty = try XCTUnwrap(NSPasteboard.boundedSnapshotItems(from: [], maxBytes: 1024))
+        XCTAssertTrue(empty.isEmpty)
+
+        let textItem = NSPasteboardItem()
+        let plainData = Data("hello world".utf8)
+        let rtfData = Data("{\\rtf1 hello}".utf8)
+        let htmlData = Data("<p>hello</p>".utf8)
+        textItem.setData(plainData, forType: .string)
+        textItem.setData(rtfData, forType: .rtf)
+        textItem.setData(htmlData, forType: .html)
+
+        let mediaItem = NSPasteboardItem()
+        let urlData = Data("https://example.com".utf8)
+        let pngData = Data(repeating: 0x89, count: 64)
+        mediaItem.setData(urlData, forType: .URL)
+        mediaItem.setData(pngData, forType: .png)
+
+        let exactTotal = plainData.count + rtfData.count + htmlData.count + urlData.count + pngData.count
+        let copied = try XCTUnwrap(NSPasteboard.boundedSnapshotItems(from: [textItem, mediaItem], maxBytes: exactTotal))
+        XCTAssertEqual(copied.count, 2)
+        XCTAssertFalse(copied[0] === textItem)
+        XCTAssertFalse(copied[1] === mediaItem)
+        XCTAssertEqual(copied[0].data(forType: .string), plainData)
+        XCTAssertEqual(copied[0].data(forType: .rtf), rtfData)
+        XCTAssertEqual(copied[0].data(forType: .html), htmlData)
+        XCTAssertEqual(copied[1].data(forType: .URL), urlData)
+        XCTAssertEqual(copied[1].data(forType: .png), pngData)
+    }
+
+    @MainActor
+    func testBoundedSnapshotItemsSkipsOversizedPayloadsAndStopsReadingEarly() {
+        let first = NSPasteboardItem()
+        first.setData(Data(repeating: 0x41, count: 60), forType: .string)
+        first.setData(Data(repeating: 0x42, count: 60), forType: .rtf)
+
+        let second = NSPasteboardItem()
+        second.setData(Data(repeating: 0x43, count: 10), forType: .html)
+
+        // Cap of 100 bytes trips on the second type of `first` (60 + 60 > 100) and never reads `second`.
+        var reads: [NSPasteboard.PasteboardType] = []
+        let oversized = NSPasteboard.boundedSnapshotItems(from: [first, second], maxBytes: 100) { item, type in
+            reads.append(type)
+            return item.data(forType: type)
+        }
+        XCTAssertNil(oversized)
+        XCTAssertEqual(reads.count, 2)
+        XCTAssertFalse(reads.contains(.html), "Should stop reading remaining items once the byte ceiling is exceeded")
+
+        // Single oversized representation also returns nil immediately.
+        let huge = NSPasteboardItem()
+        huge.setData(Data(repeating: 0xFF, count: 101), forType: .tiff)
+        XCTAssertNil(NSPasteboard.boundedSnapshotItems(from: [huge], maxBytes: 100))
+
+        // Representations returning nil data are skipped cleanly without tripping the cap.
+        let sparse = NSPasteboardItem()
+        sparse.setData(Data(repeating: 0x41, count: 10), forType: .string)
+        sparse.setData(Data(repeating: 0x42, count: 500), forType: .tiff)
+        let partial = NSPasteboard.boundedSnapshotItems(from: [sparse], maxBytes: 100) { item, type in
+            type == .tiff ? nil : item.data(forType: type)
+        }
+        XCTAssertEqual(partial?.count, 1)
+        XCTAssertEqual(partial?.first?.data(forType: .string), Data(repeating: 0x41, count: 10))
+        XCTAssertNil(partial?.first?.data(forType: .tiff))
+    }
+
+    private func makeCommandTarget() -> TextInjector.CommandTarget {
+        TextInjector.CommandTarget(
+            application: AXUIElementCreateApplication(400),
+            element: AXUIElementCreateApplication(401),
+            window: AXUIElementCreateApplication(402),
+            selection: "original",
+            range: CFRange(location: 0, length: 8)
+        )
+    }
 }
 
 /// Drives the paste path against an in-memory clipboard with a fake clock and
@@ -330,13 +895,19 @@ private final class PasteHarness {
         }
     }
 
-    func inject(_ text: String, postPaste: Bool = true) {
+    func inject(
+        _ text: String,
+        postPaste: Bool = true,
+        directInsert: (@MainActor (String, TextInjector.CommandTarget?) -> Bool)? = nil
+    ) {
         DictationTrace.$current.withValue(trace) {
             TextInjector.inject(
                 text, pasteboard: board, isSecureInputEnabled: { false }, postPaste: { postPaste },
                 now: { self.time },
-                schedule: { delay, work in self.scheduled.append((delay, work)) }
-            ) { self.results.append($0) }
+                schedule: { delay, work in self.scheduled.append((delay, work)) },
+                directInsert: directInsert,
+                completion: { self.results.append($0) }
+            )
         }
     }
 }

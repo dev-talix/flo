@@ -31,6 +31,11 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertEqual(ParakeetEngine.vocabularyTerms(from: "  \n , "), [])
     }
 
+    func testVocabularyBoostingRunsOnlyForAuthoritativeRequests() {
+        XCTAssertTrue(ParakeetEngine.shouldBoostVocabulary(for: .authoritative))
+        XCTAssertFalse(ParakeetEngine.shouldBoostVocabulary(for: .preview(TranscriptionLifetime())))
+    }
+
     func testReplacedTextKeepsASingleSegmentsTiming() {
         XCTAssertEqual(
             ParakeetEngine.replacingText(

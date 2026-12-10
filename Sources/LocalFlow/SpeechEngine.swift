@@ -81,6 +81,9 @@ protocol SpeechEngine: AnyObject, Sendable {
     /// Names and jargon to bias decoding toward. Engines without a decoder
     /// prompt ignore it.
     func setVocabulary(_ terms: String) async
+    /// Language preference for decoding. Engines that auto-detect natively
+    /// ignore it.
+    func setLanguage(_ language: TranscriptionLanguage) async
     /// Engine-specific fields for the `inferenceStarted` trace event.
     func inferenceStartFields(lowEnergy: Bool) async -> [DictationTrace.Field: Double]
     func inferenceStartFields(lowEnergy: Bool, purpose: TranscriptionPurpose) async -> [DictationTrace.Field: Double]
@@ -101,6 +104,8 @@ extension SpeechEngine {
     ) async throws -> EngineTranscription {
         try await transcribe(samples: samples, lowEnergy: lowEnergy, purpose: purpose)
     }
+
+    func setLanguage(_ language: TranscriptionLanguage) async {}
 
     func inferenceStartFields(lowEnergy: Bool) async -> [DictationTrace.Field: Double] { [:] }
     func inferenceStartFields(lowEnergy: Bool, purpose: TranscriptionPurpose) async -> [DictationTrace.Field: Double] {

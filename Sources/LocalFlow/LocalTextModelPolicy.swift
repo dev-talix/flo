@@ -15,8 +15,35 @@ protocol AppleTextModelBackend: AnyObject {
     var isAvailable: Bool { get }
 
     func cleanup(_ text: String, profile: AppStyleProfile) async throws -> TextModelGeneration
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration
     func command(system: String, prompt: String) async throws -> TextModelGeneration
     func prewarm()
+    func prewarm(profile: AppStyleProfile)
+    func prewarm(profile: AppStyleProfile, customPrompt: String?)
+}
+
+extension AppleTextModelBackend {
+    func prewarm(profile: AppStyleProfile) {
+        prewarm()
+    }
+
+    func prewarm(profile: AppStyleProfile, customPrompt: String?) {
+        prewarm(profile: profile)
+    }
+}
+
+extension AppleTextModelBackend {
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await cleanup(text, profile: profile)
+    }
 }
 
 @MainActor
@@ -25,6 +52,13 @@ protocol OllamaTextModelBackend: AnyObject {
         _ text: String,
         model: String,
         profile: AppStyleProfile
+    ) async throws -> TextModelGeneration
+
+    func cleanup(
+        _ text: String,
+        model: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
     ) async throws -> TextModelGeneration
 
     func command(
@@ -40,6 +74,15 @@ protocol OllamaTextModelBackend: AnyObject {
 }
 
 extension OllamaTextModelBackend {
+    func cleanup(
+        _ text: String,
+        model: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await cleanup(text, model: model, profile: profile)
+    }
+
     func probe() async throws { throw URLError(.unsupportedURL) }
     func installedModels() async throws -> [String] { throw URLError(.unsupportedURL) }
 }
@@ -81,12 +124,20 @@ final class LocalTextModelPolicy {
         case ollama(String)
     }
 
+    private struct CachedModelList {
+        let models: [String]
+        let fetchedAt: Date
+    }
+
     private let apple: any AppleTextModelBackend
     private let ollama: any OllamaTextModelBackend
     private let now: @MainActor () -> Date
     private let prewarmCooldown: TimeInterval
+    private let modelListCacheTTL: TimeInterval
     private var prewarmOperations: [PrewarmKey: PrewarmOperation] = [:]
     private var lastPrewarmByKey: [PrewarmKey: Date] = [:]
+    private var cachedInstalledModels: CachedModelList?
+    private var installedModelsCacheGeneration = 0
 
     private(set) var ollamaReachability = OllamaReachability.unknown
 
@@ -102,24 +153,31 @@ final class LocalTextModelPolicy {
         apple: any AppleTextModelBackend,
         ollama: any OllamaTextModelBackend,
         now: @escaping @MainActor () -> Date = { Date() },
-        prewarmCooldown: TimeInterval = 60
+        prewarmCooldown: TimeInterval = 60,
+        modelListCacheTTL: TimeInterval = 60
     ) {
         self.apple = apple
         self.ollama = ollama
         self.now = now
         self.prewarmCooldown = prewarmCooldown
+        self.modelListCacheTTL = modelListCacheTTL
     }
 
     func cleanup(
         _ rawText: String,
         model: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String? = nil
     ) async throws -> TranscriptCleanupResult {
         let trace = DictationTrace.current
         if apple.isAvailable {
             do {
                 trace?.record(.appleStarted)
-                let generation = try await apple.cleanup(rawText, profile: profile)
+                let generation = try await apple.cleanup(
+                    rawText,
+                    profile: profile,
+                    customPrompt: customPrompt
+                )
                 try Task.checkCancellation()
                 DictationDiagnosticStore.Recording.current?.record(.init(
                     stage: "cleanupCandidate", text: generation.text,
@@ -138,7 +196,12 @@ final class LocalTextModelPolicy {
         }
 
         do {
-            return try await ollamaCleanup(rawText, model: model, profile: profile)
+            return try await ollamaCleanup(
+                rawText,
+                model: model,
+                profile: profile,
+                customPrompt: customPrompt
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -187,14 +250,20 @@ final class LocalTextModelPolicy {
     private func ollamaCleanup(
         _ rawText: String,
         model: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String?
     ) async throws -> TranscriptCleanupResult {
         let trace = DictationTrace.current
         let resolvedModel = await resolvedOllamaModel(model)
         let generation: TextModelGeneration
         do {
             trace?.record(.ollamaStarted, fields: DictationTrace.runtimeFields(), model: resolvedModel)
-            generation = try await ollama.cleanup(rawText, model: resolvedModel, profile: profile)
+            generation = try await ollama.cleanup(
+                rawText,
+                model: resolvedModel,
+                profile: profile,
+                customPrompt: customPrompt
+            )
             DictationDiagnosticStore.Recording.current?.record(.init(
                 stage: "cleanupCandidate", text: generation.text,
                 status: String(describing: generation.finishReason), model: resolvedModel))
@@ -233,33 +302,49 @@ final class LocalTextModelPolicy {
 
     private func resolvedOllamaCommandModel(_ configuredModel: String) async throws -> String {
         let trace = DictationTrace.current
+        if let cached = validCachedInstalledModels() {
+            try Task.checkCancellation()
+            if let resolved = selectOllamaCommandModel(configuredModel, from: cached) {
+                return resolved
+            }
+        }
         trace?.record(.ollamaDiscoveryStarted, model: configuredModel)
         let models: [String]
         do {
-            models = try await ollama.installedModels()
+            models = try await fetchInstalledOllamaModels(forceRefresh: true)
             try Task.checkCancellation()
-            ollamaReachability = .reachable
             trace?.record(.ollamaDiscoveryFinished, status: .success)
         } catch {
             trace?.record(.ollamaDiscoveryFinished, status: isCancellation(error) || Task.isCancelled ? .cancelled : .failed)
             try handleOllamaFailure(error)
         }
 
+        guard let resolved = selectOllamaCommandModel(configuredModel, from: models) else {
+            invalidateInstalledModelsCache()
+            throw CommandModelError.noUsableModel(configured: configuredModel)
+        }
+        return resolved
+    }
+
+    private func selectOllamaCommandModel(_ configuredModel: String, from models: [String]) -> String? {
         if models.contains(configuredModel), !S1MiniCleanup.matches(model: configuredModel) {
             return configuredModel
         }
-        guard models.contains("gemma3:4b") else {
-            throw CommandModelError.noUsableModel(configured: configuredModel)
-        }
+        guard models.contains("gemma3:4b") else { return nil }
         DiagLog.log("configured Ollama command model %@ cannot be used; using gemma3:4b", configuredModel)
         return "gemma3:4b"
     }
 
     private func resolvedOllamaModel(_ configuredModel: String) async -> String {
         let trace = DictationTrace.current
-        trace?.record(.ollamaDiscoveryStarted, model: configuredModel)
-        let models = await installedOllamaModels()
-        trace?.record(.ollamaDiscoveryFinished, status: Task.isCancelled ? .cancelled : nil)
+        let models: [String]
+        if let cached = validCachedInstalledModels() {
+            models = cached
+        } else {
+            trace?.record(.ollamaDiscoveryStarted, model: configuredModel)
+            models = await installedOllamaModels(forceRefresh: true)
+            trace?.record(.ollamaDiscoveryFinished, status: Task.isCancelled ? .cancelled : nil)
+        }
         guard !models.isEmpty, !models.contains(configuredModel) else {
             return configuredModel
         }
@@ -273,7 +358,11 @@ final class LocalTextModelPolicy {
         return resolvedModel
     }
 
-    func prewarm(model: String) async {
+    func prewarm(
+        model: String,
+        profile: AppStyleProfile = .general,
+        customPrompt: String? = nil
+    ) async {
         let trace = DictationTrace.current
         trace?.record(.prewarmStarted, model: model)
         var status: DictationTrace.Status?
@@ -296,7 +385,7 @@ final class LocalTextModelPolicy {
 
         if key == .apple {
             status = .apple
-            apple.prewarm()
+            apple.prewarm(profile: profile, customPrompt: customPrompt)
             return
         }
 
@@ -327,17 +416,45 @@ final class LocalTextModelPolicy {
         }
     }
 
-    func installedOllamaModels() async -> [String] {
+    func installedOllamaModels(forceRefresh: Bool = false) async -> [String] {
         do {
-            let models = try await ollama.installedModels()
-            try Task.checkCancellation()
-            ollamaReachability = .reachable
-            return models
+            return try await fetchInstalledOllamaModels(forceRefresh: forceRefresh)
         } catch {
             if isCancellation(error) || Task.isCancelled { return [] }
+            invalidateInstalledModelsCache()
             updateReachability(after: error)
             return []
         }
+    }
+
+    private func validCachedInstalledModels() -> [String]? {
+        guard modelListCacheTTL > 0, let cached = cachedInstalledModels else { return nil }
+        let age = now().timeIntervalSince(cached.fetchedAt)
+        guard age >= 0, age < modelListCacheTTL else {
+            cachedInstalledModels = nil
+            return nil
+        }
+        return cached.models
+    }
+
+    private func invalidateInstalledModelsCache() {
+        cachedInstalledModels = nil
+        installedModelsCacheGeneration &+= 1
+    }
+
+    private func fetchInstalledOllamaModels(forceRefresh: Bool = false) async throws -> [String] {
+        if !forceRefresh, let cached = validCachedInstalledModels() {
+            try Task.checkCancellation()
+            return cached
+        }
+        let generation = installedModelsCacheGeneration
+        let models = try await ollama.installedModels()
+        try Task.checkCancellation()
+        ollamaReachability = .reachable
+        if modelListCacheTTL > 0, generation == installedModelsCacheGeneration {
+            cachedInstalledModels = CachedModelList(models: models, fetchedAt: now())
+        }
+        return models
     }
 
     private func validatedCleanup(
@@ -360,6 +477,7 @@ final class LocalTextModelPolicy {
         if isCancellation(error) || Task.isCancelled {
             throw CancellationError()
         }
+        invalidateInstalledModelsCache()
         updateReachability(after: error)
         throw error
     }
@@ -368,6 +486,7 @@ final class LocalTextModelPolicy {
         if isCancellation(error) { return }
         if error is URLError {
             ollamaReachability = .unreachable
+            invalidateInstalledModelsCache()
         } else {
             ollamaReachability = .reachable
         }

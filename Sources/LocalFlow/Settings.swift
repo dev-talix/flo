@@ -23,7 +23,9 @@ enum Settings {
 
     enum Key {
         static let hotkey = "hotkey"
+        static let handsFreeDoubleTap = "handsFreeDoubleTap"
         static let whisperModel = "whisperModel"
+        static let speechLanguage = "speechLanguage"
         static let cleanupEnabled = "cleanupEnabled"
         static let literalFormatting = "literalFormatting"
         static let ollamaModel = "ollamaModel"
@@ -43,8 +45,10 @@ enum Settings {
         static let commandModeEnabled = "commandModeEnabled"
         static let snippets = "snippets"
         static let verbatimSnippets = "verbatimSnippets"
+        static let appDictationRules = "appDictationRules"
         static let automaticUpdates = "automaticUpdates"
         static let loginItemSetupDone = "loginItemSetupDone"
+        static let onboardingCompleted = "onboardingCompleted"
         static let hudTheme = "hudTheme"
         static let hudOrigin = "hudOrigin"
         static let settingsWindowOrigin = "settingsWindowOrigin"
@@ -62,9 +66,23 @@ enum Settings {
         set { defaults.set(newValue.rawValue, forKey: Key.hotkey) }
     }
 
+    /// Double-tap the dictation shortcut to keep recording hands-free until
+    /// tapped again (or cancelled with Escape).
+    static var handsFreeDoubleTap: Bool {
+        get { loadBool(from: defaults, key: Key.handsFreeDoubleTap, default: true) }
+        set { defaults.set(newValue, forKey: Key.handsFreeDoubleTap) }
+    }
+
     static var whisperModel: String {
         get { defaults.string(forKey: Key.whisperModel) ?? defaultWhisperModel }
         set { defaults.set(newValue, forKey: Key.whisperModel) }
+    }
+
+    /// Language preference for Whisper decoding (`.english` by default, or
+    /// `.auto` for per-utterance detection on multilingual models).
+    static var speechLanguage: TranscriptionLanguage {
+        get { loadRawValue(from: defaults, key: Key.speechLanguage, default: .english) }
+        set { defaults.set(newValue.rawValue, forKey: Key.speechLanguage) }
     }
 
     /// Comma-separated names and jargon (people, products, acronyms) to
@@ -208,6 +226,23 @@ enum Settings {
         }
     }
 
+    /// Per-app overrides for cleanup mode, literal formatting, writing style,
+    /// and optional extra cleanup instructions. Stored as JSON in UserDefaults.
+    static var appDictationRules: [AppDictationRule] {
+        get { loadAppDictationRules(from: defaults) }
+        set { storeAppDictationRules(newValue, in: defaults) }
+    }
+
+    static func loadAppDictationRules(from defaults: UserDefaults) -> [AppDictationRule] {
+        guard let data = defaults.data(forKey: Key.appDictationRules) else { return [] }
+        return (try? JSONDecoder().decode([AppDictationRule].self, from: data)) ?? []
+    }
+
+    static func storeAppDictationRules(_ rules: [AppDictationRule], in defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(rules) else { return }
+        defaults.set(data, forKey: Key.appDictationRules)
+    }
+
     /// Check for and install new versions in the background. Sparkle keeps
     /// its own copy of this in SUEnableAutomaticChecks; this is the value
     /// the Settings toggle reads and writes.
@@ -286,6 +321,21 @@ enum Settings {
     static var loginItemSetupDone: Bool {
         get { defaults.bool(forKey: Key.loginItemSetupDone) }
         set { defaults.set(newValue, forKey: Key.loginItemSetupDone) }
+    }
+
+    /// True once the user has completed or skipped first-run onboarding, or
+    /// an already-configured install upgraded from a release before onboarding.
+    static var onboardingCompleted: Bool {
+        get { loadOnboardingCompleted(from: defaults) }
+        set { storeOnboardingCompleted(newValue, in: defaults) }
+    }
+
+    static func loadOnboardingCompleted(from defaults: UserDefaults) -> Bool {
+        loadBool(from: defaults, key: Key.onboardingCompleted, default: false)
+    }
+
+    static func storeOnboardingCompleted(_ completed: Bool, in defaults: UserDefaults) {
+        defaults.set(completed, forKey: Key.onboardingCompleted)
     }
 
     static func loadBool(from defaults: UserDefaults, key: String, default defaultValue: Bool) -> Bool {

@@ -35,9 +35,15 @@ enum TranscriptCleanup {
     """
 
     /// The full instruction set for one dictation: the base rules plus the
-    /// house style for whatever app the text is going into.
-    static func instructions(for profile: AppStyleProfile) -> String {
-        systemPrompt + "\n\n" + profile.styleInstruction
+    /// house style for whatever app the text is going into, optionally
+    /// followed by user-supplied app-specific guidance.
+    static func instructions(for profile: AppStyleProfile, customPrompt: String? = nil) -> String {
+        let base = systemPrompt + "\n\n" + profile.styleInstruction
+        guard let extra = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !extra.isEmpty else {
+            return base
+        }
+        return base + "\n\nApp-specific guidance: " + extra
     }
 
     /// Sanity-checks a cleaner's output; a misfired cleaner (empty answer,
@@ -99,11 +105,68 @@ enum S1MiniCleanup {
     }
 }
 
+/// Holds at most one prewarmed session keyed by its exact system instructions.
+/// Taking a matching session consumes and clears the slot so no session is ever
+/// reused across two requests (preventing transcript context accumulation).
+@MainActor
+struct SingleUseSessionCache<Session> {
+    private var cached: (instructions: String, session: Session)?
+
+    mutating func store(instructions: String, session: Session) {
+        cached = (instructions, session)
+    }
+
+    mutating func clear() {
+        cached = nil
+    }
+
+    func hasMatch(for instructions: String) -> Bool {
+        cached?.instructions == instructions
+    }
+
+    mutating func take(instructions: String, make: () -> Session) -> Session {
+        if let entry = cached, entry.instructions == instructions {
+            cached = nil
+            return entry.session
+        }
+        return make()
+    }
+}
+
 /// Cleanup on Apple's on-device foundation model. No server, no install,
 /// fully local, and fast enough for dictation (a short transcript cleans in
 /// well under a second on Apple silicon). Preferred over Ollama whenever
 /// the OS provides it.
 enum AppleIntelligenceCleaner {
+    #if canImport(FoundationModels)
+    @available(macOS 26.0, *)
+    @MainActor
+    private enum SessionCache {
+        private static var cache = SingleUseSessionCache<LanguageModelSession>()
+
+        static func prewarm(instructions: String) {
+            guard case .available = SystemLanguageModel.default.availability else {
+                cache.clear()
+                return
+            }
+            let session = LanguageModelSession(instructions: instructions)
+            session.prewarm()
+            cache.store(instructions: instructions, session: session)
+        }
+
+        static func prewarmIfNeeded(instructions: String) {
+            guard !cache.hasMatch(for: instructions) else { return }
+            prewarm(instructions: instructions)
+        }
+
+        static func take(instructions: String) -> LanguageModelSession {
+            cache.take(instructions: instructions) {
+                LanguageModelSession(instructions: instructions)
+            }
+        }
+    }
+    #endif
+
     static var isAvailable: Bool {
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else { return false }
@@ -112,16 +175,22 @@ enum AppleIntelligenceCleaner {
         return false
     }
 
-    /// Starts loading the on-device model's resources so the first real
-    /// cleanup call doesn't pay them. No-op when the model isn't available.
-    static func prewarm() {
+    /// Starts loading the on-device model's resources and retains the prewarmed
+    /// single-use session for the next matching request. No-op when unavailable.
+    @MainActor
+    static func prewarm(profile: AppStyleProfile = .general, customPrompt: String? = nil) {
+        prewarm(instructions: TranscriptCleanup.instructions(for: profile, customPrompt: customPrompt))
+    }
+
+    @MainActor
+    static func prewarm(instructions: String) {
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else { return }
-        guard case .available = SystemLanguageModel.default.availability else { return }
-        LanguageModelSession(instructions: TranscriptCleanup.systemPrompt).prewarm()
+        SessionCache.prewarm(instructions: instructions)
         #endif
     }
 
+    @MainActor
     static func respond(
         instructions: String,
         prompt: String,
@@ -132,25 +201,32 @@ enum AppleIntelligenceCleaner {
         guard #available(macOS 26.0, *) else {
             return TextModelGeneration(text: fallback, finishReason: .complete)
         }
-        // A fresh session per dictation: a reused one accumulates every
-        // previous transcript as context and eventually overflows it.
-        let session = LanguageModelSession(instructions: instructions)
+        // Consume any matching prewarmed session once: reusing a session across
+        // dictations accumulates prior transcripts as context and overflows it.
+        let session = SessionCache.take(instructions: instructions)
         let response = try await session.respond(
             to: prompt,
             options: GenerationOptions(temperature: temperature)
         )
+        if !Task.isCancelled {
+            Task { @MainActor in
+                SessionCache.prewarmIfNeeded(instructions: instructions)
+            }
+        }
         return TextModelGeneration(text: response.content, finishReason: .complete)
         #else
         return TextModelGeneration(text: fallback, finishReason: .complete)
         #endif
     }
 
+    @MainActor
     static func generateCleanup(
         _ rawText: String,
-        profile: AppStyleProfile = .general
+        profile: AppStyleProfile = .general,
+        customPrompt: String? = nil
     ) async throws -> TextModelGeneration {
         try await respond(
-            instructions: TranscriptCleanup.instructions(for: profile),
+            instructions: TranscriptCleanup.instructions(for: profile, customPrompt: customPrompt),
             prompt: rawText,
             temperature: 0.1,
             fallback: rawText
@@ -165,7 +241,19 @@ final class AppleIntelligenceTextModelBackend: AppleTextModelBackend {
     }
 
     func cleanup(_ text: String, profile: AppStyleProfile) async throws -> TextModelGeneration {
-        try await AppleIntelligenceCleaner.generateCleanup(text, profile: profile)
+        try await cleanup(text, profile: profile, customPrompt: nil)
+    }
+
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await AppleIntelligenceCleaner.generateCleanup(
+            text,
+            profile: profile,
+            customPrompt: customPrompt
+        )
     }
 
     func command(system: String, prompt: String) async throws -> TextModelGeneration {
@@ -179,5 +267,13 @@ final class AppleIntelligenceTextModelBackend: AppleTextModelBackend {
 
     func prewarm() {
         AppleIntelligenceCleaner.prewarm()
+    }
+
+    func prewarm(profile: AppStyleProfile) {
+        AppleIntelligenceCleaner.prewarm(profile: profile)
+    }
+
+    func prewarm(profile: AppStyleProfile, customPrompt: String?) {
+        AppleIntelligenceCleaner.prewarm(profile: profile, customPrompt: customPrompt)
     }
 }

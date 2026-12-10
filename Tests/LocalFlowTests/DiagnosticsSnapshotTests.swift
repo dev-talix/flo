@@ -140,12 +140,22 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertEqual(DiagnosticsSnapshot.parse(text).traces.first?.dispatchMs, 600)
     }
 
+    func testSuccessfulAccessibilityDispatchCountsAsReleaseToDispatch() throws {
+        let text = try [
+            line(event(firstID, ordinal: 0, name: .resultReady, releaseMs: 100, status: .success)),
+            line(event(firstID, ordinal: 1, name: .accessibilityDispatched, releaseMs: 120, status: .success))
+        ].joined(separator: "\n")
+
+        XCTAssertEqual(DiagnosticsSnapshot.parse(text).traces.first?.dispatchMs, 120)
+    }
+
     func testMissingOrUnsuccessfulDispatchHasNoReleaseToDispatchMeasurement() throws {
         let cases: [[DictationTrace.Event]] = [
             [event(firstID, name: .resultReady, releaseMs: 100, status: .success),
              event(firstID, ordinal: 1, name: .clipboardWindowResolved, releaseMs: 2600, status: .unchangedClipboard)],
             [event(firstID, name: .pasteDispatched, releaseMs: 100, status: .failed)],
             [event(firstID, name: .typingDispatched, releaseMs: 100, status: .failed)],
+            [event(firstID, name: .accessibilityDispatched, releaseMs: 100, status: .failed)],
             [event(firstID, name: .pasteDispatched, releaseMs: 100)],
             [event(firstID, name: .pasteDispatched, status: .success)]
         ]

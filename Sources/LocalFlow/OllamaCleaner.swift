@@ -163,7 +163,21 @@ final class OllamaLocalTextModelBackend: OllamaTextModelBackend {
         model: String,
         profile: AppStyleProfile
     ) async throws -> TextModelGeneration {
-        try await client.generate(OllamaCleaner.generateRequest(text, model: model, profile: profile))
+        try await cleanup(text, model: model, profile: profile, customPrompt: nil)
+    }
+
+    func cleanup(
+        _ text: String,
+        model: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await client.generate(OllamaCleaner.generateRequest(
+            text,
+            model: model,
+            profile: profile,
+            customPrompt: customPrompt
+        ))
     }
 
     func command(
@@ -234,13 +248,16 @@ struct OllamaCleaner {
     static func generateRequest(
         _ rawText: String,
         model: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String? = nil
     ) -> GenerateRequest {
         let isS1Mini = S1MiniCleanup.matches(model: model)
         return GenerateRequest(
             model: model,
             keepAlive: keepAlive,
-            system: isS1Mini ? S1MiniCleanup.systemPrompt : TranscriptCleanup.instructions(for: profile),
+            system: isS1Mini
+                ? S1MiniCleanup.systemPrompt
+                : TranscriptCleanup.instructions(for: profile, customPrompt: customPrompt),
             prompt: isS1Mini ? S1MiniCleanup.prompt(for: rawText, profile: profile) : rawText,
             stream: false,
             think: .bool(false),

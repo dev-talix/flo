@@ -38,5 +38,21 @@
 	<integer>86400</integer>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Flo records audio while you hold the dictation hotkey so it can transcribe your speech on-device.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Audio File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.audio</string>
+				<string>public.mpeg-4</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

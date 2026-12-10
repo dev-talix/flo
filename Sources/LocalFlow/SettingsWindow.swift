@@ -5,7 +5,14 @@ import SwiftUI
 struct RecentDictation: Identifiable {
     let id = UUID()
     let text: String
-    let at = Date()
+    let styleProfile: AppStyleProfile
+    let at: Date
+
+    init(text: String, styleProfile: AppStyleProfile = .general, at: Date = Date()) {
+        self.text = text
+        self.styleProfile = styleProfile
+        self.at = at
+    }
 }
 
 /// One learned fix: what Whisper heard vs. what it should have written.
@@ -22,19 +29,58 @@ struct SnippetPair: Identifiable, Equatable {
     var expansion: String
 }
 
+/// One currently running GUI application offered in the per-app rules picker.
+struct RunningAppOption: Identifiable, Hashable {
+    let bundleID: String
+    let name: String
+    var id: String { bundleID }
+
+    @MainActor
+    static func current() -> [RunningAppOption] {
+        var seen: Set<String> = []
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> RunningAppOption? in
+                guard let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !bundleID.isEmpty else { return nil }
+                let key = bundleID.lowercased()
+                guard seen.insert(key).inserted else { return nil }
+                let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return RunningAppOption(
+                    bundleID: bundleID,
+                    name: (name?.isEmpty == false ? name! : bundleID)
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}
+
 // MARK: - Model
 
 /// Observable settings-window state. SettingsApplication validates and
 /// persists changes and updates running objects through its injected effects.
 @MainActor
 final class SettingsModel: ObservableObject {
+    typealias RepolishHandler = @MainActor (RecentDictation) async -> RepolishLastDictation.Outcome
+
     private let settingsApplication: SettingsApplication
     private let historyWriter: DictationHistoryWriter
+    private let appRulesDefaults: UserDefaults
+    private let textModelPolicy: LocalTextModelPolicy
+    private let onRepolish: RepolishHandler?
+    private let copyToPasteboard: @MainActor (String) -> Void
     private var isSynchronizingApplicationValues = false
+    private var isLoadingAppRules = false
+    private var historyPaneVisible = false
+    private var lastHistorySearchQuery = ""
+    private var historySearchGeneration = 0
+    private var repolishStatusWorkItem: DispatchWorkItem?
 
     @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
     @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
+    @Published var handsFreeDoubleTap = true { didSet { forward(oldValue != handsFreeDoubleTap, .handsFreeDoubleTap(handsFreeDoubleTap)) } }
     @Published var whisperModel: String = Settings.defaultWhisperModel { didSet { forward(oldValue != whisperModel, .whisperModel(whisperModel)) } }
+    @Published var speechLanguage: TranscriptionLanguage = .english { didSet { forward(oldValue != speechLanguage, .speechLanguage(speechLanguage)) } }
     @Published var micUID: String? = nil { didSet { forward(oldValue != micUID, .microphone(micUID)) } }
     @Published var cleanupEnabled = false { didSet { forward(oldValue != cleanupEnabled, .cleanupEnabled(cleanupEnabled)) } }
     @Published var literalFormatting = false { didSet { forward(oldValue != literalFormatting, .literalFormatting(literalFormatting)) } }
@@ -74,6 +120,65 @@ final class SettingsModel: ObservableObject {
         snippets.removeAll { $0.id == id }
     }
 
+    @Published var appRules: [AppDictationRule] = [] {
+        didSet {
+            guard oldValue != appRules, !isLoadingAppRules else { return }
+            Settings.storeAppDictationRules(appRules, in: appRulesDefaults)
+        }
+    }
+
+    func addAppRule(_ rule: AppDictationRule) {
+        let trimmedPrefix = rule.bundleIDPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKey = AppDictationRule.normalizedBundleIDPrefix(trimmedPrefix)
+        guard !targetKey.isEmpty else { return }
+        let trimmedName = rule.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRule = AppDictationRule(
+            id: rule.id,
+            appName: trimmedName.isEmpty ? trimmedPrefix : trimmedName,
+            bundleIDPrefix: trimmedPrefix,
+            cleanupMode: rule.cleanupMode,
+            literalFormatting: rule.literalFormatting,
+            styleProfile: rule.styleProfile,
+            customPrompt: rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        var updated = appRules
+        if let existingIndex = updated.firstIndex(where: {
+            AppDictationRule.normalizedBundleIDPrefix($0.bundleIDPrefix) == targetKey
+        }) {
+            updated[existingIndex] = normalizedRule
+        } else {
+            updated.append(normalizedRule)
+        }
+        appRules = updated
+    }
+
+    func updateAppRule(_ rule: AppDictationRule) {
+        let trimmedPrefix = rule.bundleIDPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKey = AppDictationRule.normalizedBundleIDPrefix(trimmedPrefix)
+        guard !targetKey.isEmpty else { return }
+        guard let index = appRules.firstIndex(where: { $0.id == rule.id }) else { return }
+        let trimmedName = rule.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRule = AppDictationRule(
+            id: rule.id,
+            appName: trimmedName.isEmpty ? trimmedPrefix : trimmedName,
+            bundleIDPrefix: trimmedPrefix,
+            cleanupMode: rule.cleanupMode,
+            literalFormatting: rule.literalFormatting,
+            styleProfile: rule.styleProfile,
+            customPrompt: rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        var updated = appRules
+        updated[index] = normalizedRule
+        updated.removeAll {
+            $0.id != rule.id && AppDictationRule.normalizedBundleIDPrefix($0.bundleIDPrefix) == targetKey
+        }
+        appRules = updated
+    }
+
+    func removeAppRule(_ id: UUID) {
+        appRules.removeAll { $0.id == id }
+    }
+
     @Published var corrections: [CorrectionPair] = [] {
         didSet {
             forward(
@@ -107,20 +212,146 @@ final class SettingsModel: ObservableObject {
 
     @Published var ollamaReachable = true
     @Published var availableOllamaModels: [String] = []
+    @Published var runningApps: [RunningAppOption] = []
     @Published var devices: [AudioInputDevice] = []
     @Published var systemDefaultName: String?
     @Published var recentDictations: [RecentDictation] = []
     @Published var lastIssue: UserFacingIssue?
 
     @Published private(set) var deletingHistory = false
+    @Published private(set) var historySearchResults: [DictationHistoryEntry] = []
+    @Published private(set) var searchingHistory = false
+    @Published private(set) var repolishingDictationID: UUID?
+    @Published private(set) var repolishStatusMessage: String?
+
+    var isRepolishing: Bool { repolishingDictationID != nil }
 
     init(
         settingsApplication: SettingsApplication,
-        historyWriter: DictationHistoryWriter = DictationHistory.writer
+        historyWriter: DictationHistoryWriter = DictationHistory.writer,
+        appRulesDefaults: UserDefaults = .standard,
+        textModelPolicy: LocalTextModelPolicy? = nil,
+        onRepolish: RepolishHandler? = nil,
+        copyToPasteboard: @escaping @MainActor (String) -> Void = SettingsModel.writeToGeneralPasteboard
     ) {
         self.settingsApplication = settingsApplication
         self.historyWriter = historyWriter
+        self.appRulesDefaults = appRulesDefaults
+        self.textModelPolicy = textModelPolicy ?? .shared
+        self.onRepolish = onRepolish
+        self.copyToPasteboard = copyToPasteboard
+        isLoadingAppRules = true
+        self.appRules = Settings.loadAppDictationRules(from: appRulesDefaults)
+        isLoadingAppRules = false
         synchronizeApplicationValues()
+    }
+
+    func refreshRunningApps() {
+        runningApps = RunningAppOption.current()
+    }
+
+    static func writeToGeneralPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func copyText(_ text: String) {
+        copyToPasteboard(text)
+    }
+
+    func setHistoryPaneVisible(_ visible: Bool, query: String) {
+        historyPaneVisible = visible
+        lastHistorySearchQuery = query
+        if visible {
+            searchHistory(query: query)
+        }
+    }
+
+    func searchHistory(query: String, limit: Int = 200) {
+        lastHistorySearchQuery = query
+        historySearchGeneration += 1
+        let generation = historySearchGeneration
+        searchingHistory = true
+        historyWriter.search(query: query, limit: limit) { [weak self] entries in
+            guard let self, self.historySearchGeneration == generation else { return }
+            self.searchingHistory = false
+            self.historySearchResults = entries
+        }
+    }
+
+    func beginRepolishing(_ dictationID: UUID) {
+        repolishingDictationID = dictationID
+        repolishStatusWorkItem?.cancel()
+        repolishStatusMessage = nil
+    }
+
+    func endRepolishing() {
+        repolishingDictationID = nil
+    }
+
+    func setRepolishStatus(_ message: String?) {
+        repolishStatusWorkItem?.cancel()
+        repolishStatusMessage = message
+        guard let message else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.repolishStatusMessage == message else { return }
+            self.repolishStatusMessage = nil
+        }
+        repolishStatusWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+    }
+
+    @discardableResult
+    func repolish(_ dictation: RecentDictation) async -> RepolishLastDictation.Outcome {
+        guard !isRepolishing else {
+            return .unavailable(
+                original: dictation.text,
+                issue: UserFacingIssue(
+                    summary: "Polish already in progress",
+                    details: "Wait for the current polish request to finish."
+                )
+            )
+        }
+        beginRepolishing(dictation.id)
+        defer { endRepolishing() }
+
+        if let onRepolish {
+            return await onRepolish(dictation)
+        }
+
+        let outcome = await RepolishLastDictation.polish(
+            dictation.text,
+            model: ollamaModel,
+            profile: dictation.styleProfile,
+            policy: textModelPolicy
+        )
+        switch outcome {
+        case .polished(let polished):
+            copyToPasteboard(polished)
+            if polished != dictation.text {
+                if saveHistory {
+                    historyWriter.record(polished)
+                }
+                recentDictations.insert(
+                    RecentDictation(text: polished, styleProfile: dictation.styleProfile),
+                    at: 0
+                )
+                if recentDictations.count > 5 { recentDictations.removeLast() }
+                if historyPaneVisible {
+                    searchHistory(query: lastHistorySearchQuery)
+                }
+            }
+            lastIssue = nil
+            setRepolishStatus(
+                polished == dictation.text
+                    ? "Already clean — copied to clipboard."
+                    : "Polished text copied to clipboard."
+            )
+        case .unavailable(_, let issue):
+            lastIssue = issue
+        }
+        return outcome
     }
 
     func deleteHistory() {
@@ -135,6 +366,7 @@ final class SettingsModel: ObservableObject {
                     details: "Some saved dictations may remain. Try again. \(error.localizedDescription)"
                 )
             }
+            self.searchHistory(query: self.lastHistorySearchQuery)
         }
     }
 
@@ -156,7 +388,9 @@ final class SettingsModel: ObservableObject {
         isSynchronizingApplicationValues = true
         let v = settingsApplication.values
         hotkey = v.hotkey
+        handsFreeDoubleTap = v.handsFreeDoubleTap
         whisperModel = v.whisperModel
+        speechLanguage = v.speechLanguage
         micUID = v.microphoneUID
         automaticUpdates = v.automaticUpdates
         startAtLogin = v.startAtLogin
@@ -189,14 +423,18 @@ final class SettingsModel: ObservableObject {
         } else {
             systemDefaultName = nil
         }
+        refreshRunningApps()
         // Reflect changes made elsewhere, including first-run registration.
         settingsApplication.refreshLoginItemState()
         synchronizeApplicationValues()
         // Feed the model pickers whatever is installed right now; models
         // pulled while the window was closed appear on the next open.
         Task { [weak self] in
-            let models = await LocalTextModelPolicy.shared.installedOllamaModels()
+            let models = await LocalTextModelPolicy.shared.installedOllamaModels(forceRefresh: true)
             self?.availableOllamaModels = models
+        }
+        if historyPaneVisible {
+            searchHistory(query: lastHistorySearchQuery)
         }
     }
 }
@@ -342,6 +580,133 @@ struct NewSnippetForm: View {
     }
 }
 
+struct AppRuleForm: View {
+    @Binding var appName: String
+    @Binding var bundleIDPrefix: String
+    @Binding var cleanupMode: AppDictationRule.CleanupOverride
+    @Binding var literalFormatting: AppDictationRule.ToggleOverride
+    @Binding var styleProfile: AppStyleProfile?
+    @Binding var customPrompt: String
+    let runningApps: [RunningAppOption]
+    let isEditing: Bool
+    let onRefreshRunningApps: () -> Void
+    let onCancelEdit: () -> Void
+    let onSave: () -> Void
+
+    private var canSave: Bool {
+        !AppDictationRule.normalizedBundleIDPrefix(bundleIDPrefix).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Menu("Choose running app…") {
+                    if runningApps.isEmpty {
+                        Text("No running apps found")
+                    } else {
+                        ForEach(runningApps) { app in
+                            Button("\(app.name) (\(app.bundleID))") {
+                                appName = app.name
+                                bundleIDPrefix = app.bundleID
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                Button(action: onRefreshRunningApps) {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh running apps")
+                .accessibilityLabel("Refresh running apps")
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("App name")
+                        .font(.subheadline.weight(.medium))
+                    TextField("App name", text: $appName, prompt: Text("e.g. Terminal"))
+                        .textFieldStyle(.roundedBorder)
+                        .labelsHidden()
+                        .accessibilityLabel("App name")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bundle ID or prefix")
+                        .font(.subheadline.weight(.medium))
+                    TextField("Bundle ID or prefix", text: $bundleIDPrefix, prompt: Text("e.g. com.apple.Terminal"))
+                        .textFieldStyle(.roundedBorder)
+                        .labelsHidden()
+                        .accessibilityLabel("Bundle ID or prefix")
+                }
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    Text("Cleanup")
+                        .font(.subheadline.weight(.medium))
+                        .gridColumnAlignment(.leading)
+                    Picker("Cleanup", selection: $cleanupMode) {
+                        ForEach(AppDictationRule.CleanupOverride.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow {
+                    Text("Literal formatting")
+                        .font(.subheadline.weight(.medium))
+                    Picker("Literal formatting", selection: $literalFormatting) {
+                        ForEach(AppDictationRule.ToggleOverride.allCases, id: \.self) { toggle in
+                            Text(toggle.label).tag(toggle)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow {
+                    Text("Style")
+                        .font(.subheadline.weight(.medium))
+                    Picker("Style", selection: $styleProfile) {
+                        Text("Automatic").tag(nil as AppStyleProfile?)
+                        Divider()
+                        ForEach(AppStyleProfile.allCases, id: \.self) { profile in
+                            Text(profile.label).tag(Optional(profile))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Custom cleanup instruction")
+                    .font(.subheadline.weight(.medium))
+                TextField(
+                    "Custom cleanup instruction",
+                    text: $customPrompt,
+                    prompt: Text("Optional, e.g. Keep responses terse with no greeting"),
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .lineLimit(2...4)
+                .accessibilityLabel("Custom cleanup instruction")
+            }
+
+            HStack {
+                Spacer()
+                if isEditing {
+                    Button("Cancel", action: onCancelEdit)
+                }
+                Button(isEditing ? "Save rule" : "Add rule", action: onSave)
+                    .disabled(!canSave)
+            }
+        }
+    }
+}
+
 enum SettingsPane: String, CaseIterable, Identifiable {
     case general = "General"
     case dictation = "Dictation"
@@ -383,6 +748,14 @@ struct SettingsView: View {
     @State private var diagnosticFileError: String?
     @State private var newSnippetTrigger = ""
     @State private var newSnippetExpansion = ""
+    @State private var editingAppRuleID: UUID?
+    @State private var ruleAppName = ""
+    @State private var ruleBundleIDPrefix = ""
+    @State private var ruleCleanupMode: AppDictationRule.CleanupOverride = .inherit
+    @State private var ruleLiteralFormatting: AppDictationRule.ToggleOverride = .inherit
+    @State private var ruleStyleProfile: AppStyleProfile? = nil
+    @State private var ruleCustomPrompt = ""
+    @State private var historySearchQuery = ""
 
     private var cleanupLabel: String {
         AppleIntelligenceCleaner.isAvailable
@@ -486,12 +859,17 @@ struct SettingsView: View {
 
     private var generalPane: some View {
         Form {
-            Section("Keyboard shortcut") {
+            Section {
                 Picker("Hold to dictate", selection: $model.hotkey) {
                     ForEach(HotkeyManager.Key.allCases, id: \.self) { key in
                         Text(key.label).tag(key)
                     }
                 }
+                Toggle("Double-tap shortcut for hands-free dictation", isOn: $model.handsFreeDoubleTap)
+            } header: {
+                Text("Keyboard shortcut")
+            } footer: {
+                captionFooter("Double-tap the shortcut to keep recording without holding it. Tap again to finish, or press Escape to cancel.")
             }
 
             Section {
@@ -520,10 +898,14 @@ struct SettingsView: View {
             Section {
                 DisclosureGroup("Using Flo") {
                     HelpRow(symbol: "mic.fill", title: "Dictate anywhere") {
-                        Text("Hold **\(model.hotkey.label)**, speak, let go. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        if model.handsFreeDoubleTap {
+                            Text("Hold **\(model.hotkey.label)**, speak, let go — or double-tap it to dictate hands-free and tap again to finish. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        } else {
+                            Text("Hold **\(model.hotkey.label)**, speak, let go. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        }
                     }
                     HelpRow(symbol: "escape", title: "Changed your mind") {
-                        Text("Press **Escape** while holding the key, or while the dots show, and nothing gets pasted. It doesn't work in password fields.")
+                        Text("Press **Escape** while recording, or while the dots show, and nothing gets pasted. It doesn't work in password fields.")
                     }
                     HelpRow(symbol: "text.badge.plus", title: "Say the formatting") {
                         Text("\u{201C}new line\u{201D}, \u{201C}new paragraph\u{201D}, \u{201C}bullet point\u{201D}, \u{201C}numbered list\u{201D}, \u{201C}next item\u{201D}, and \u{201C}thumbs up emoji\u{201D} (and ~45 other emoji names) become real formatting.")
@@ -550,7 +932,7 @@ struct SettingsView: View {
 
     private var dictationPane: some View {
         Form {
-            Section("Transcription") {
+            Section {
                 Picker("Speech model", selection: $model.whisperModel) {
                     ForEach(TranscriptionModel.groups, id: \.self) { group in
                         Section(group) {
@@ -558,6 +940,15 @@ struct SettingsView: View {
                                 Text(entry.label).tag(entry.id)
                             }
                         }
+                    }
+                }
+
+                Picker("Language", selection: $model.speechLanguage) {
+                    Text(TranscriptionLanguage.english.label).tag(TranscriptionLanguage.english)
+                    Text(TranscriptionLanguage.auto.label).tag(TranscriptionLanguage.auto)
+                    Divider()
+                    ForEach(TranscriptionLanguage.allCases.filter { $0 != .english && $0 != .auto }) { language in
+                        Text(language.label).tag(language)
                     }
                 }
 
@@ -571,6 +962,10 @@ struct SettingsView: View {
                             .tag(Optional(uid))
                     }
                 }
+            } header: {
+                Text("Transcription")
+            } footer: {
+                captionFooter("Defaults to English for Whisper models. Choose Auto-detect or a specific language when using multilingual Whisper models (Large v3 or Large v3 Turbo); English-only models always transcribe English. Parakeet TDT 0.6B v3 auto-detects across 25 European languages automatically.")
             }
 
             Section {
@@ -599,14 +994,15 @@ struct SettingsView: View {
     }
 
     private var cleanupPane: some View {
-        Form {
+        let usesCleanup = model.cleanupEnabled || model.appRules.contains { $0.cleanupMode == .polished }
+        return Form {
             Section {
                 Picker("Dictation finish", selection: $model.cleanupEnabled) {
                     Text("Fast").tag(false)
                     Text("Polished").tag(true)
                 }
                 captionFooter(cleanupLabel)
-                if model.cleanupEnabled && !AppleIntelligenceCleaner.isAvailable && !model.ollamaReachable {
+                if usesCleanup && !AppleIntelligenceCleaner.isAvailable && !model.ollamaReachable {
                     warningBanner("Ollama isn't running — raw transcripts will be pasted until it's back.")
                 }
             } header: {
@@ -622,8 +1018,117 @@ struct SettingsView: View {
             } footer: {
                 captionFooter("s1-mini is a small model built specifically for cleaning up dictation. Any other model works as a general cleaner.")
             }
+
+            Section {
+                ForEach(model.appRules) { rule in
+                    appRuleRow(rule)
+                }
+                AppRuleForm(
+                    appName: $ruleAppName,
+                    bundleIDPrefix: $ruleBundleIDPrefix,
+                    cleanupMode: $ruleCleanupMode,
+                    literalFormatting: $ruleLiteralFormatting,
+                    styleProfile: $ruleStyleProfile,
+                    customPrompt: $ruleCustomPrompt,
+                    runningApps: model.runningApps,
+                    isEditing: editingAppRuleID != nil,
+                    onRefreshRunningApps: { model.refreshRunningApps() },
+                    onCancelEdit: { resetAppRuleForm() },
+                    onSave: { saveAppRule() }
+                )
+            } header: {
+                Text("App-specific rules")
+            } footer: {
+                captionFooter("Override cleanup mode, literal formatting, writing style, or cleanup guidance for specific apps. Matches an exact bundle ID or a dot-separated prefix (such as com.jetbrains); the longest match wins. Custom cleanup instructions apply to Apple Intelligence and instruct Ollama models.")
+            }
         }
         .formStyle(.grouped)
+        .onAppear { model.refreshRunningApps() }
+    }
+
+    private func appRuleRow(_ rule: AppDictationRule) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(rule.appName)
+                        .font(.body.weight(.medium))
+                    Text(rule.bundleIDPrefix)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text(rule.overrideSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                let prompt = rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prompt.isEmpty {
+                    Text("“\(prompt)”")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                beginEditingAppRule(rule)
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.borderless)
+            .help("Edit this rule")
+            .accessibilityLabel("Edit rule for \(rule.appName)")
+            Button {
+                if editingAppRuleID == rule.id {
+                    resetAppRuleForm()
+                }
+                model.removeAppRule(rule.id)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("Remove this rule")
+            .accessibilityLabel("Remove rule for \(rule.appName)")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func beginEditingAppRule(_ rule: AppDictationRule) {
+        editingAppRuleID = rule.id
+        ruleAppName = rule.appName
+        ruleBundleIDPrefix = rule.bundleIDPrefix
+        ruleCleanupMode = rule.cleanupMode
+        ruleLiteralFormatting = rule.literalFormatting
+        ruleStyleProfile = rule.styleProfile
+        ruleCustomPrompt = rule.customPrompt
+    }
+
+    private func resetAppRuleForm() {
+        editingAppRuleID = nil
+        ruleAppName = ""
+        ruleBundleIDPrefix = ""
+        ruleCleanupMode = .inherit
+        ruleLiteralFormatting = .inherit
+        ruleStyleProfile = nil
+        ruleCustomPrompt = ""
+    }
+
+    private func saveAppRule() {
+        let rule = AppDictationRule(
+            id: editingAppRuleID ?? UUID(),
+            appName: ruleAppName,
+            bundleIDPrefix: ruleBundleIDPrefix,
+            cleanupMode: ruleCleanupMode,
+            literalFormatting: ruleLiteralFormatting,
+            styleProfile: ruleStyleProfile,
+            customPrompt: ruleCustomPrompt
+        )
+        if editingAppRuleID != nil {
+            model.updateAppRule(rule)
+        } else {
+            model.addAppRule(rule)
+        }
+        resetAppRuleForm()
     }
 
     /// Installed Ollama models as a menu; falls back to a free text field
@@ -762,6 +1267,11 @@ struct SettingsView: View {
     private var historyPane: some View {
         Form {
             Section {
+                if let status = model.repolishStatusMessage {
+                    Label(status, systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if model.recentDictations.isEmpty {
                     Text("Nothing dictated yet this session.")
                         .font(.caption)
@@ -781,10 +1291,23 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
-                            Button("Copy") {
-                                let pasteboard = NSPasteboard.general
-                                pasteboard.clearContents()
-                                pasteboard.setString(dictation.text, forType: .string)
+                            HStack(spacing: 6) {
+                                Button {
+                                    Task { await model.repolish(dictation) }
+                                } label: {
+                                    if model.repolishingDictationID == dictation.id {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Text("Polish")
+                                    }
+                                }
+                                .disabled(model.isRepolishing)
+                                .help("Clean up this dictation locally and copy the result to the clipboard")
+
+                                Button("Copy") {
+                                    model.copyText(dictation.text)
+                                }
                             }
                         }
                     }
@@ -792,7 +1315,83 @@ struct SettingsView: View {
             } header: {
                 Text("Recent dictations")
             } footer: {
-                captionFooter("The last five this session. The full history lives in the daily log below.")
+                captionFooter("The last five this session. Polish cleans up a dictation locally and copies the result to the clipboard.")
+            }
+
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search saved dictations…", text: $historySearchQuery)
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                    if !historySearchQuery.isEmpty {
+                        Button {
+                            historySearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear search")
+                        .accessibilityLabel("Clear search")
+                    }
+                    if model.searchingHistory {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                if model.historySearchResults.isEmpty {
+                    if !model.searchingHistory {
+                        let trimmed = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text(trimmed.isEmpty
+                            ? "No saved dictations yet."
+                            : "No saved dictations match “\(trimmed)”.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(model.historySearchResults.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 {
+                                    Divider()
+                                }
+                                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.text)
+                                            .lineLimit(4)
+                                            .textSelection(.enabled)
+                                        Text("\(entry.day) · \(entry.time)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Button("Copy") {
+                                        model.copyText(entry.text)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                            }
+                        }
+                    }
+                    .frame(height: min(max(CGFloat(model.historySearchResults.count) * 64, 76), 240))
+                }
+            } header: {
+                Text("Search history")
+            } footer: {
+                let count = model.historySearchResults.count
+                let trimmed = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if count > 0 {
+                    captionFooter(
+                        trimmed.isEmpty
+                            ? "Showing \(count == 1 ? "1 recent saved dictation" : "\(count) recent saved dictations") from your daily logs."
+                            : "\(count == 1 ? "1 matching dictation" : "\(count) matching dictations") in your daily logs."
+                    )
+                } else {
+                    captionFooter("Searches daily Markdown history logs stored on this Mac.")
+                }
             }
 
             Section {
@@ -877,9 +1476,19 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            model.setHistoryPaneVisible(true, query: historySearchQuery)
             if DictationDiagnosticStore.shared.hasWriteFailure {
                 diagnosticFileError = Self.diagnosticSaveFailedMessage
             }
+        }
+        .onDisappear {
+            model.setHistoryPaneVisible(false, query: historySearchQuery)
+        }
+        .onChange(of: historySearchQuery) { _, newValue in
+            model.searchHistory(query: newValue)
+        }
+        .onChange(of: model.recentDictations.first?.id) { _, _ in
+            model.searchHistory(query: historySearchQuery)
         }
         .onReceive(NotificationCenter.default.publisher(for: DictationDiagnosticStore.writeFailedNotification)) { _ in
             diagnosticFileError = Self.diagnosticSaveFailedMessage
@@ -1008,6 +1617,126 @@ struct ThemeTile: View {
     }
 }
 
+/// Shared 30 Hz display clock for all Settings theme gallery tiles. Runs one
+/// timer whenever at least one registered preview is in a visible window,
+/// invalidates it when empty or occluded, and skips scrolled-offscreen tiles.
+@MainActor
+final class ThemeGalleryClock {
+    private struct WeakView {
+        weak var view: PreviewHudView?
+    }
+
+    static let shared = ThemeGalleryClock()
+    nonisolated static let frameInterval: TimeInterval = 1.0 / 30.0
+
+    let interval: TimeInterval
+    private let isWindowVisible: @MainActor (NSWindow) -> Bool
+    private var views: [ObjectIdentifier: WeakView] = [:]
+    private var timer: Timer?
+
+    init(
+        interval: TimeInterval = ThemeGalleryClock.frameInterval,
+        isWindowVisible: @escaping @MainActor (NSWindow) -> Bool = {
+            $0.isVisible && $0.occlusionState.contains(.visible)
+        }
+    ) {
+        self.interval = interval
+        self.isWindowVisible = isWindowVisible
+    }
+
+    var isRunning: Bool { timer != nil }
+    var activeViewCount: Int {
+        views.values.reduce(0) { $0 + ($1.view != nil ? 1 : 0) }
+    }
+
+    func register(_ view: PreviewHudView) {
+        views[ObjectIdentifier(view)] = WeakView(view: view)
+        updateTimerState()
+    }
+
+    func unregister(_ view: PreviewHudView) {
+        views.removeValue(forKey: ObjectIdentifier(view))
+        updateTimerState()
+    }
+
+    func tick() {
+        var anyLive = false
+        var anyEligible = false
+        var staleKeys: [ObjectIdentifier] = []
+        for (id, box) in views {
+            guard let view = box.view else {
+                staleKeys.append(id)
+                continue
+            }
+            anyLive = true
+            if let window = view.window {
+                guard isWindowVisible(window) else { continue }
+            }
+            anyEligible = true
+            guard !view.isHiddenOrHasHiddenAncestor,
+                  !view.visibleRect.isEmpty,
+                  !view.visibleRect.intersection(view.bounds).isEmpty else {
+                continue
+            }
+            view.advanceFrame(dt: interval)
+        }
+        for id in staleKeys {
+            views.removeValue(forKey: id)
+        }
+        if !anyLive || !anyEligible {
+            stopTimer()
+        }
+    }
+
+    private func hasEligibleViews() -> Bool {
+        var staleKeys: [ObjectIdentifier] = []
+        var eligible = false
+        for (id, box) in views {
+            guard let view = box.view else {
+                staleKeys.append(id)
+                continue
+            }
+            if let window = view.window {
+                if isWindowVisible(window) { eligible = true }
+            } else {
+                eligible = true
+            }
+        }
+        for id in staleKeys {
+            views.removeValue(forKey: id)
+        }
+        return eligible
+    }
+
+    private func updateTimerState() {
+        if hasEligibleViews() {
+            startTimerIfNeeded()
+        } else {
+            stopTimer()
+        }
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.tick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 /// Hosts one theme renderer, self-driven by synthesized speech.
 struct ThemePreview: NSViewRepresentable {
     let theme: HudTheme
@@ -1027,13 +1756,18 @@ final class PreviewHudView: NSView {
     override var isFlipped: Bool { true }
 
     private let renderer: HudRenderer
-    private var time: CGFloat = 0
-    private var timer: Timer?
+    private let clock: ThemeGalleryClock
+    private(set) var time: CGFloat = 0
+    private var spectrumBuffer = [CGFloat](repeating: 0, count: 12)
     private var visibilityObservers: [NSObjectProtocol] = []
 
-    init(theme: HudTheme) {
+    init(theme: HudTheme, clock: ThemeGalleryClock? = nil) {
         renderer = theme.makeRenderer()
+        self.clock = clock ?? .shared
         super.init(frame: .zero)
+        // Clip to own bounds so visibleRect becomes empty when scrolled
+        // outside the Settings scroll view on macOS 14+.
+        clipsToBounds = true
     }
 
     @available(*, unavailable)
@@ -1044,7 +1778,7 @@ final class PreviewHudView: NSView {
     }
 
     /// The settings window outlives a close now, so "am I in a window" is no
-    /// longer the right animation trigger: 16 renderers must not keep
+    /// longer the right animation trigger: 17 renderers must not keep
     /// running at 30fps behind a closed window. Follow actual visibility.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1083,21 +1817,16 @@ final class PreviewHudView: NSView {
     }
 
     private func startAnimating() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.time += 1.0 / 30.0
-                self.needsDisplay = true
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        clock.register(self)
     }
 
     func stopAnimating() {
-        timer?.invalidate()
-        timer = nil
+        clock.unregister(self)
+    }
+
+    func advanceFrame(dt: TimeInterval) {
+        time += CGFloat(dt)
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1106,7 +1835,14 @@ final class PreviewHudView: NSView {
         let t = Double(time)
         let level = SyntheticSpeech.level(at: t)
         let spectrum = SyntheticSpeech.spectrum(at: t, level: level)
-        renderer.render(in: ctx, bounds: bounds, t: time, dt: 1.0 / 30.0,
-                        level: CGFloat(level), spectrum: spectrum.map { CGFloat($0) })
+        if spectrumBuffer.count != spectrum.count {
+            spectrumBuffer = spectrum.map { CGFloat($0) }
+        } else {
+            for i in spectrum.indices {
+                spectrumBuffer[i] = CGFloat(spectrum[i])
+            }
+        }
+        renderer.render(in: ctx, bounds: bounds, t: time, dt: CGFloat(clock.interval),
+                        level: CGFloat(level), spectrum: spectrumBuffer)
     }
 }

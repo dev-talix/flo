@@ -50,7 +50,9 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
                     ? "First, " + saved + " Second, Talix. Third, " + saved
                     : "1. " + saved + "\n2. Talix.\n3. " + saved
                 XCTAssertEqual(outcomes, [.finalTranscript(generation: 21, text: expected)])
-                XCTAssertEqual(inputs, !polished ? [] : literal ? ["First,", "Second, Talix. Third,"] : ["1.", "2. Talix.\n3."])
+                let expectedInputs = !polished ? [] : literal ? ["First,", "Second, Talix. Third,"] : ["1.", "2. Talix.\n3."]
+                XCTAssertEqual(inputs.count, expectedInputs.count)
+                XCTAssertEqual(Set(inputs), Set(expectedInputs))
             }
         }
     }
@@ -72,7 +74,8 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         ))
         pipeline.release(generation: 22, fullSamples: speech)
         await fulfillment(of: [delivered], timeout: 1)
-        XCTAssertEqual(inputs, ["1.", "2. Get eggs."])
+        XCTAssertEqual(inputs.count, 2)
+        XCTAssertEqual(Set(inputs), ["1.", "2. Get eggs."])
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 22, text: "1. code\n2. Get eggs.")])
     }
 
@@ -87,11 +90,11 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
             transcribe: { _ in "First, insert code. Second, get eggs. Third, insert code. Finally, done." },
             cleanup: { request in
                 inputs.append(request.text)
-                if inputs.count == 1 {
+                if request.text == "2. Get eggs.\n3." {
                     cleanupStarted = Date()
-                    return .init(text: "REWRITTEN", succeeded: true)
+                    return await withCheckedContinuation { continuation = $0; started.fulfill() }
                 }
-                return await withCheckedContinuation { continuation = $0; started.fulfill() }
+                return .init(text: "REWRITTEN", succeeded: true)
             },
             onOutcome: { outcomes.append($0); delivered.fulfill() }
         )
@@ -106,7 +109,8 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 23, text: expected)])
         continuation?.resume(returning: .init(text: "LATE REWRITE", succeeded: true))
         for _ in 0..<50 { await Task.yield() }
-        XCTAssertEqual(inputs, ["1.", "2. Get eggs.\n3."])
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(Set(inputs), ["1.", "2. Get eggs.\n3.", "4. Done."])
         XCTAssertEqual(outcomes.count, 1)
     }
 
@@ -125,7 +129,8 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         pipeline.begin(generation: 1, context: context(cleanupEnabled: true))
         pipeline.release(generation: 1, fullSamples: speech)
         await fulfillment(of: [delivered], timeout: 1)
-        XCTAssertEqual(inputs, ["Talix", "and", "done"])
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(Set(inputs), ["Talix", "and", "done"])
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 1, text: "TALIX " + code + " AND " + code + " DONE")])
     }
 
@@ -154,13 +159,14 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         for releaseDeadline in [false, true] {
             let delivered = expectation(description: "fallback")
             let started = expectation(description: "cleanup started")
-            var continuation: CheckedContinuation<TranscriptCleanupResult, Never>?
+            started.expectedFulfillmentCount = 2
+            var continuations: [CheckedContinuation<TranscriptCleanupResult, Never>] = []
             var outcomes: [DictationSessionOutcome] = []
             let pipeline = DictationSessionPipeline(
                 transcribe: { _ in "talex insert code. done" },
                 cleanup: { _ in
                     await withCheckedContinuation {
-                        continuation = $0
+                        continuations.append($0)
                         started.fulfill()
                     }
                 },
@@ -172,7 +178,9 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
             pipeline.release(generation: 3, fullSamples: speech)
             await fulfillment(of: [started, delivered], timeout: 1)
             XCTAssertEqual(outcomes, [.finalTranscript(generation: 3, text: "Talix " + code + " done")])
-            continuation?.resume(returning: .init(text: "rewritten late", succeeded: true))
+            for continuation in continuations {
+                continuation.resume(returning: .init(text: "rewritten late", succeeded: true))
+            }
             for _ in 0..<50 { await Task.yield() }
             XCTAssertEqual(outcomes.count, 1)
         }
@@ -246,8 +254,9 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 6, text: code)])
     }
 
-    func testTimeoutAfterPartialCleanupRestoresAllProseAndStopsLaterSpans() async {
+    func testTimeoutAfterPartialCleanupRestoresAllProseAndCancelsInFlightSpans() async {
         let started = expectation(description: "second span stalled")
+        let cancelled = expectation(description: "stalled span cancelled")
         let delivered = expectation(description: "whole fallback")
         var continuation: CheckedContinuation<TranscriptCleanupResult, Never>?
         var inputs: [String] = []
@@ -256,19 +265,26 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
             transcribe: { _ in "before insert code middle insert code after" },
             cleanup: { request in
                 inputs.append(request.text)
-                if inputs.count == 1 { return .init(text: "POLISHED", succeeded: true) }
-                return await withCheckedContinuation { continuation = $0; started.fulfill() }
+                if request.text == "middle" {
+                    return await withTaskCancellationHandler {
+                        await withCheckedContinuation { continuation = $0; started.fulfill() }
+                    } onCancel: {
+                        cancelled.fulfill()
+                    }
+                }
+                return .init(text: "POLISHED", succeeded: true)
             },
             onOutcome: { outcomes.append($0); delivered.fulfill() },
             cleanupTimeout: 0.05
         )
         pipeline.begin(generation: 7, context: context(cleanupEnabled: true))
         pipeline.release(generation: 7, fullSamples: speech)
-        await fulfillment(of: [started, delivered], timeout: 1)
+        await fulfillment(of: [started, delivered, cancelled], timeout: 1)
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 7, text: "before " + code + " middle " + code + " after")])
         continuation?.resume(returning: .init(text: "LATE", succeeded: true))
         for _ in 0..<50 { await Task.yield() }
-        XCTAssertEqual(inputs, ["before", "middle"])
+        XCTAssertEqual(inputs.count, 3)
+        XCTAssertEqual(Set(inputs), ["before", "middle", "after"])
         XCTAssertEqual(outcomes.count, 1)
     }
 
@@ -328,6 +344,70 @@ final class VerbatimSnippetPipelineTests: XCTestCase {
         pipeline.release(generation: 10, fullSamples: speech)
         await fulfillment(of: [delivered], timeout: 1)
         XCTAssertEqual(outcomes, [.finalTranscript(generation: 10, text: "before " + code + " after")])
+    }
+
+    func testMultiPartSnippetCleanupRunsConcurrentlyAndPreservesOrder() async {
+        let allStarted = expectation(description: "all three prose spans entered cleanup concurrently")
+        allStarted.expectedFulfillmentCount = 3
+        let delivered = expectation(description: "concurrent composition delivered")
+        var continuations: [String: CheckedContinuation<TranscriptCleanupResult, Never>] = [:]
+        var outcomes: [DictationSessionOutcome] = []
+        let events = TraceEvents()
+        let trace = DictationTrace(sink: { events.append($0) })
+        let pipeline = DictationSessionPipeline(
+            transcribe: { _ in "first insert code middle insert code last" },
+            cleanup: { request in
+                await withCheckedContinuation { continuation in
+                    continuations[request.text] = continuation
+                    allStarted.fulfill()
+                }
+            },
+            onOutcome: { outcomes.append($0); delivered.fulfill() }
+        )
+        pipeline.begin(generation: 11, context: context(cleanupEnabled: true), trace: trace)
+        pipeline.release(generation: 11, fullSamples: speech)
+        await fulfillment(of: [allStarted], timeout: 1)
+
+        // Complete spans in reverse order to verify reassembly preserves exact part order.
+        continuations.removeValue(forKey: "last")?.resume(returning: .init(text: "LAST", succeeded: true))
+        continuations.removeValue(forKey: "middle")?.resume(returning: .init(text: "MIDDLE", succeeded: true))
+        continuations.removeValue(forKey: "first")?.resume(returning: .init(text: "FIRST", succeeded: true))
+
+        await fulfillment(of: [delivered], timeout: 1)
+        XCTAssertEqual(outcomes, [.finalTranscript(generation: 11, text: "FIRST " + code + " MIDDLE " + code + " LAST")])
+        XCTAssertEqual(events.events.first(where: { $0.name == .cleanupFinished })?.status, .success)
+    }
+
+    func testMultiPartSnippetCleanupAggregatesSucceededAndPreservesPartialFallback() async {
+        let allStarted = expectation(description: "all three spans started concurrently")
+        allStarted.expectedFulfillmentCount = 3
+        let delivered = expectation(description: "partial fallback delivered")
+        var continuations: [String: CheckedContinuation<TranscriptCleanupResult, Never>] = [:]
+        var outcomes: [DictationSessionOutcome] = []
+        let events = TraceEvents()
+        let trace = DictationTrace(sink: { events.append($0) })
+        let pipeline = DictationSessionPipeline(
+            transcribe: { _ in "first insert code middle insert code last" },
+            cleanup: { request in
+                await withCheckedContinuation { continuation in
+                    continuations[request.text] = continuation
+                    allStarted.fulfill()
+                }
+            },
+            onOutcome: { outcomes.append($0); delivered.fulfill() }
+        )
+        pipeline.begin(generation: 12, context: context(cleanupEnabled: true), trace: trace)
+        pipeline.release(generation: 12, fullSamples: speech)
+        await fulfillment(of: [allStarted], timeout: 1)
+
+        // One span fails (returning raw fallback), while the others succeed out of order.
+        continuations.removeValue(forKey: "last")?.resume(returning: .init(text: "LAST", succeeded: true))
+        continuations.removeValue(forKey: "middle")?.resume(returning: .init(text: "middle", succeeded: false))
+        continuations.removeValue(forKey: "first")?.resume(returning: .init(text: "FIRST", succeeded: true))
+
+        await fulfillment(of: [delivered], timeout: 1)
+        XCTAssertEqual(outcomes, [.finalTranscript(generation: 12, text: "FIRST " + code + " middle " + code + " LAST")])
+        XCTAssertEqual(events.events.first(where: { $0.name == .cleanupFinished })?.status, .fallback)
     }
 
     private func context(cleanupEnabled: Bool) -> DictationSessionContext {

@@ -3,12 +3,22 @@ import AppKit
 /// Where the dictation is going. Writing into Mail is not the same job as
 /// writing into Slack, and the cleanup pass should not produce the same
 /// text for both. Resolved from the frontmost app at dictation time.
-enum AppStyleProfile: String {
+enum AppStyleProfile: String, Codable, CaseIterable, Sendable {
     case email
     case workChat
     case personalChat
     case code
     case general
+
+    var label: String {
+        switch self {
+        case .email: return "Email"
+        case .workChat: return "Work chat"
+        case .personalChat: return "Personal chat"
+        case .code: return "Code & terminal"
+        case .general: return "General"
+        }
+    }
 
     /// Appended to the cleanup instructions. Deliberately about register
     /// and punctuation only: never about content.
