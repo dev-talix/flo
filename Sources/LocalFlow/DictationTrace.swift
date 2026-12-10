@@ -24,7 +24,7 @@ final class DictationTrace: @unchecked Sendable {
         case prewarmStarted, prewarmReturned
         case resultReady, resultDelivered, cancellationRequested
         case injectionQueued, injectionStarted, injectionSkipped
-        case pasteDispatched, typingStarted, typingDispatched, clipboardWindowResolved
+        case pasteDispatched, typingStarted, typingDispatched, accessibilityDispatched, clipboardWindowResolved
         case pasteboardRead
     }
 

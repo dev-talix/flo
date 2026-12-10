@@ -58,15 +58,24 @@ final class TranscriptionModelTests: XCTestCase {
         }
     }
 
-    func testDisablingLiveTranscriptKeepsChunkCadenceWithoutPreviewWork() {
-        for model in [TranscriptionModel.defaultID, TranscriptionModel.parakeetV3ID] {
-            let enabled = IncrementalCadence.forModel(model)
-            let disabled = IncrementalCadence.forModel(model, liveTranscript: false)
-            XCTAssertNil(disabled.previewTickSeconds)
-            XCTAssertEqual(disabled.startSeconds, enabled.startSeconds)
-            XCTAssertEqual(disabled.tickSeconds, enabled.tickSeconds)
-            XCTAssertEqual(disabled.firstSnapshotSeconds, enabled.startSeconds)
-            XCTAssertEqual(disabled.snapshotSeconds, enabled.tickSeconds)
-        }
+    func testDisablingLiveTranscriptKeepsWhisperChunksAndDisablesParakeetRecordingWork() {
+        let whisperEnabled = IncrementalCadence.forModel(TranscriptionModel.defaultID)
+        let whisperDisabled = IncrementalCadence.forModel(TranscriptionModel.defaultID, liveTranscript: false)
+        XCTAssertNil(whisperDisabled.previewTickSeconds)
+        XCTAssertTrue(whisperDisabled.runsIncrementalChunks)
+        XCTAssertTrue(whisperDisabled.hasRecordingSnapshots)
+        XCTAssertEqual(whisperDisabled.startSeconds, whisperEnabled.startSeconds)
+        XCTAssertEqual(whisperDisabled.tickSeconds, whisperEnabled.tickSeconds)
+        XCTAssertEqual(whisperDisabled.firstSnapshotSeconds, whisperEnabled.startSeconds)
+        XCTAssertEqual(whisperDisabled.snapshotSeconds, whisperEnabled.tickSeconds)
+
+        let parakeetEnabled = IncrementalCadence.forModel(TranscriptionModel.parakeetV3ID)
+        let parakeetDisabled = IncrementalCadence.forModel(TranscriptionModel.parakeetV3ID, liveTranscript: false)
+        XCTAssertTrue(parakeetEnabled.runsIncrementalChunks)
+        XCTAssertTrue(parakeetEnabled.hasRecordingSnapshots)
+        XCTAssertTrue(parakeetDisabled.decodesWholeUtteranceOnRelease)
+        XCTAssertNil(parakeetDisabled.previewTickSeconds)
+        XCTAssertFalse(parakeetDisabled.runsIncrementalChunks)
+        XCTAssertFalse(parakeetDisabled.hasRecordingSnapshots)
     }
 }

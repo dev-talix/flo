@@ -125,6 +125,7 @@ actor Transcriber {
     // otherwise build several multi-hundred-MB pipelines concurrently.
     private let loadGate = TranscriptionGate()
     private var vocabularyText = ""
+    private var language: TranscriptionLanguage = .english
 
     var isLoaded: Bool { engine != nil }
 
@@ -167,13 +168,22 @@ actor Transcriber {
             throw error
         }
         await loadGate.release()
-        // Apply the vocabulary before publishing the engine so no request
-        // runs without it. Repeat if it changed during the await.
-        var appliedVocabulary: String
-        repeat {
-            appliedVocabulary = vocabularyText
-            await pipe.setVocabulary(appliedVocabulary)
-        } while appliedVocabulary != vocabularyText
+        // Apply vocabulary and language before publishing the engine so no
+        // request runs without them. Repeat if either changed during an await.
+        var appliedVocabulary: String?
+        var appliedLanguage: TranscriptionLanguage?
+        while appliedVocabulary != vocabularyText || appliedLanguage != language {
+            if appliedVocabulary != vocabularyText {
+                let target = vocabularyText
+                await pipe.setVocabulary(target)
+                appliedVocabulary = target
+            }
+            if appliedLanguage != language {
+                let target = language
+                await pipe.setLanguage(target)
+                appliedLanguage = target
+            }
+        }
 
         // The actor is reentrant across those awaits: a later load may have
         // started (and even finished) meanwhile. Last requested wins.
@@ -204,6 +214,13 @@ actor Transcriber {
     func setVocabulary(_ terms: String) async {
         vocabularyText = terms
         await engine?.setVocabulary(terms)
+    }
+
+    /// Language preference for speech decoding. Re-applied to every engine
+    /// this actor loads.
+    func setLanguage(_ language: TranscriptionLanguage) async {
+        self.language = language
+        await engine?.setLanguage(language)
     }
 
     /// `lowEnergy` marks audio whose RMS was near silence: Whisper reliably
@@ -301,10 +318,17 @@ actor Transcriber {
     }
 
     /// Transcribes an audio file (any AVFoundation-readable format).
-    /// Used by the `--transcribe` CLI mode for testing and benchmarking.
-    func transcribe(file path: String) async throws -> String {
+    /// Used by the `--transcribe` CLI mode and the menu bar file transcriber.
+    func transcribe(file path: String, lifetime: TranscriptionLifetime? = nil) async throws -> String {
         guard engine != nil else { throw TranscriberError.notLoaded }
-        return try await transcribe(samples: WhisperEngine.loadSamples(path: path))
+        try Task.checkCancellation()
+        try lifetime?.checkCurrent()
+        let samples = try await Task.detached(priority: .userInitiated) {
+            try WhisperEngine.loadSamples(path: path)
+        }.value
+        try Task.checkCancellation()
+        try lifetime?.checkCurrent()
+        return try await transcribe(samples: samples, lifetime: lifetime)
     }
 
     func transcribe(_ request: DictationTranscriptionRequest) async throws -> String {

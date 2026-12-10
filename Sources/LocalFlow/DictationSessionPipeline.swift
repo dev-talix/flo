@@ -7,8 +7,9 @@ import Foundation
 /// committed. Busy previews skip ticks rather than queue more inference.
 ///
 /// Parakeet has no text prompt, so it ends every chunk with a period and
-/// capitalizes the next one. Its chunks feed only the HUD, and release decodes
-/// the whole utterance once (about 150 ms for 50 s of audio).
+/// capitalizes the next one. Its chunks feed only the HUD as non-authoritative
+/// previews (skipped altogether when live transcript is off), and release
+/// decodes the whole utterance once (about 150 ms for 50 s of audio).
 struct IncrementalCadence: Equatable {
     let startSeconds: TimeInterval
     let tickSeconds: TimeInterval
@@ -23,6 +24,17 @@ struct IncrementalCadence: Equatable {
         startSeconds: 4, tickSeconds: 2, previewTickSeconds: 1, previewStartSeconds: 1,
         decodesWholeUtteranceOnRelease: true
     )
+
+    /// Parakeet decodes the whole utterance on release, so its incremental
+    /// chunks only serve the live HUD and do not run when live transcript is off.
+    var runsIncrementalChunks: Bool {
+        !decodesWholeUtteranceOnRelease || previewTickSeconds != nil
+    }
+
+    /// True when recording needs periodic snapshots for chunks or HUD previews.
+    var hasRecordingSnapshots: Bool {
+        runsIncrementalChunks || previewTickSeconds != nil
+    }
 
     /// When capture takes its first snapshot, and how often after that.
     var firstSnapshotSeconds: TimeInterval {
@@ -161,6 +173,11 @@ final class DictationSessionPipeline {
         /// Explicit interruption and the release deadline cancel it immediately.
         var previewTask: Task<Void, Never>?
         var previewLifetime: TranscriptionLifetime?
+        /// HUD-only incremental chunks (when `decodesWholeUtteranceOnRelease`
+        /// is true) stay off `activeTask` so release can queue final decoding
+        /// immediately and evict queued HUD chunks at the gate.
+        var hudChunkTask: Task<Void, Never>?
+        var hudChunkLifetime: TranscriptionLifetime?
         var inferenceLifetimes: [UUID: TranscriptionLifetime] = [:]
         var lastPreviewRange: Range<Int>?
         var displayedPreview: DisplayedPreview?
@@ -237,10 +254,12 @@ final class DictationSessionPipeline {
 
     func canAcceptIncrementalChunk(generation: Int) -> Bool {
         guard let session = sessions[generation] else { return false }
-        return !session.cancelled
+        return session.context.incrementalCadence.runsIncrementalChunks
+            && !session.cancelled
             && !session.incrementalFailed
             && session.releaseAudio == nil
             && session.activeTask == nil
+            && session.hudChunkTask == nil
             && session.pendingChunks.isEmpty
     }
 
@@ -272,7 +291,8 @@ final class DictationSessionPipeline {
         guard let session = sessions[generation] else { return }
         // Previews bring snapshots faster than the chunk tick, but chunk
         // attempts keep the chunk tick.
-        if sampleOffset + samples.count >= session.nextChunkSnapshotSamples {
+        if session.context.incrementalCadence.runsIncrementalChunks,
+           sampleOffset + samples.count >= session.nextChunkSnapshotSamples {
             processChunkSnapshot(session, samples: samples, sampleOffset: sampleOffset)
         }
         startPreviewIfNeeded(session, samples: samples, sampleOffset: sampleOffset)
@@ -324,6 +344,7 @@ final class DictationSessionPipeline {
             // A chunk in flight would commit past the preview's start and
             // make its result stale.
             && session.activeTask == nil
+            && session.hudChunkTask == nil
             && session.pendingChunks.isEmpty
     }
 
@@ -401,6 +422,7 @@ final class DictationSessionPipeline {
         sourceEndIndex: Int?
     ) {
         guard let session = sessions[generation],
+              session.context.incrementalCadence.runsIncrementalChunks,
               !session.cancelled,
               !session.incrementalFailed,
               session.releaseAudio == nil else { return }
@@ -455,6 +477,7 @@ final class DictationSessionPipeline {
               session.releaseAudio == nil else { return }
 
         session.previewLifetime?.invalidate()
+        session.hudChunkLifetime?.invalidate()
 
         let fullSamples = full.originalSamples
         recordCapturedAudio(generation: generation, samples: fullSamples)
@@ -478,7 +501,8 @@ final class DictationSessionPipeline {
         }
         // Submitted chunks include queued and in-flight work, even before the
         // first chunk completes. Only those sessions can need a separate tail.
-        let reusesFull = session.nextChunkIndex == 0 || session.incrementalFailed
+        let reusesFull = session.context.incrementalCadence.decodesWholeUtteranceOnRelease
+            || session.nextChunkIndex == 0 || session.incrementalFailed
             || (tailSamples == nil && session.incrementalSampleEnd == 0)
         session.releaseAudio = ReleaseAudio(
             full: full, tail: reusesFull ? full : DictationAudioPreparation(samples: derivedTail)
@@ -500,6 +524,7 @@ final class DictationSessionPipeline {
         trace?.record(.cancellationRequested)
         if let session = sessions.removeValue(forKey: generation) {
             session.previewLifetime?.invalidate()
+            session.hudChunkLifetime?.invalidate()
             for lifetime in session.inferenceLifetimes.values { lifetime.invalidate() }
             session.releaseTimeout?.cancel()
             session.cleanupDeadline?.cancel()
@@ -507,8 +532,12 @@ final class DictationSessionPipeline {
             session.personalVoice?.finish(status: "cancelled")
             session.cancelled = true
             session.pendingChunks.removeAll()
-            if interruptInference { session.previewTask?.cancel() }
+            if interruptInference {
+                session.previewTask?.cancel()
+                session.hudChunkTask?.cancel()
+            }
             session.previewTask = nil
+            session.hudChunkTask = nil
             if interruptInference || session.activeTaskIsCleanup {
                 session.activeTask?.cancel()
             }
@@ -538,7 +567,13 @@ final class DictationSessionPipeline {
         }
 
         if !session.pendingChunks.isEmpty {
-            transcribeNextChunk(session)
+            if session.context.incrementalCadence.decodesWholeUtteranceOnRelease {
+                if session.hudChunkTask == nil {
+                    transcribeNextHudChunk(session)
+                }
+            } else {
+                transcribeNextChunk(session)
+            }
             return
         }
 
@@ -547,6 +582,55 @@ final class DictationSessionPipeline {
             transcribeFullUtterance(session, audio: release.full)
         } else {
             transcribeTail(session, release: release)
+        }
+    }
+
+    /// Transcribes a HUD-only incremental chunk for engines that decode the
+    /// whole utterance on release. Uses preview purpose so engines skip
+    /// final-only work such as Parakeet CTC vocabulary rescoring, and stays
+    /// off `activeTask` so release can queue final decoding immediately.
+    private func transcribeNextHudChunk(_ session: Session) {
+        let chunk = session.pendingChunks.removeFirst()
+        let lifetime = TranscriptionLifetime()
+        session.hudChunkLifetime = lifetime
+        let request = DictationTranscriptionRequest(
+            generation: session.generation,
+            segment: .incrementalChunk(index: chunk.index),
+            samples: chunk.audio.samples,
+            lowEnergy: chunk.audio.lowEnergy,
+            purpose: .preview(lifetime)
+        )
+        session.hudChunkTask = Task { @MainActor [weak self, weak session] in
+            guard let self, let session else { return }
+            let text = request.samples.isEmpty
+                ? "" : (try? await runTranscription(request, session: session))
+            session.hudChunkTask = nil
+            session.hudChunkLifetime = nil
+            guard isCurrent(session), session.releaseAudio == nil else { return }
+            guard let text, !text.isEmpty else {
+                // Keep live HUD previews and future chunk boundaries consistent
+                // without marking the session failed for release.
+                session.pendingChunks.removeAll()
+                session.incrementalSampleEnd = session.completedSampleEnd
+                session.nextPauseSeconds = chunk.pauseSecondsBefore
+                return
+            }
+            session.committedText = Transcriber.joinTranscriptParts(
+                session.committedText,
+                text,
+                pauseSeconds: chunk.pauseSecondsBefore
+            )
+            session.completedSampleEnd = chunk.sourceEndIndex ?? session.completedSampleEnd
+            // Keep a preview that covers newer words. A successful chunk
+            // must still appear if no preview has supplied those words.
+            if (session.displayedPreview?.range.upperBound ?? 0) <= session.completedSampleEnd {
+                onPartialTranscript?(session.generation, session.committedText)
+            }
+            session.chunkCount += 1
+            session.trace?.record(.chunkCompleted, fields: [
+                .chunkIndex: Double(chunk.index), .completedEnd: Double(session.completedSampleEnd)
+            ])
+            advance(session)
         }
     }
 
@@ -722,30 +806,83 @@ final class DictationSessionPipeline {
                 await DictationDiagnosticStore.Recording.$current.withValue(session.diagnostics) {
                     // One deadline covers all prose spans. A timeout restores
                     // the entire deterministic composition, never a partial edit.
+                    let hasSnippets = parts.contains { if case .verbatim = $0 { return true }; return false }
+                    struct CleanupSpan: Sendable {
+                        let partIndex: Int
+                        let body: String
+                    }
+                    var spans: [CleanupSpan] = []
+                    for (index, part) in parts.enumerated() {
+                        guard case .transcript(let text) = part else { continue }
+                        // Preserve spacing at snippet boundaries even when a
+                        // cleaner trims its input or rewrites all of the prose.
+                        let body = hasSnippets ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
+                        guard !body.isEmpty else { continue }
+                        spans.append(CleanupSpan(partIndex: index, body: body))
+                    }
+
+                    guard self.isCurrent(session), !Task.isCancelled else {
+                        return TranscriptCleanupResult(text: composed, succeeded: false)
+                    }
+
+                    let cleanedByPartIndex: [Int: TranscriptCleanupResult]
+                    if spans.count <= 1 {
+                        if let span = spans.first {
+                            let cleaned = await self.cleanup(.init(
+                                generation: session.generation, text: span.body, context: session.context
+                            ))
+                            cleanedByPartIndex = [span.partIndex: cleaned]
+                        } else {
+                            cleanedByPartIndex = [:]
+                        }
+                    } else {
+                        let generation = session.generation
+                        let context = session.context
+                        cleanedByPartIndex = await withTaskGroup(
+                            of: (Int, TranscriptCleanupResult).self,
+                            returning: [Int: TranscriptCleanupResult].self
+                        ) { group in
+                            for span in spans {
+                                group.addTask { @MainActor [weak self] in
+                                    guard let self, !Task.isCancelled else {
+                                        return (span.partIndex, TranscriptCleanupResult(text: span.body, succeeded: false))
+                                    }
+                                    let cleaned = await self.cleanup(.init(
+                                        generation: generation, text: span.body, context: context
+                                    ))
+                                    return (span.partIndex, cleaned)
+                                }
+                            }
+                            var results: [Int: TranscriptCleanupResult] = [:]
+                            results.reserveCapacity(spans.count)
+                            for await (index, cleaned) in group {
+                                results[index] = cleaned
+                            }
+                            return results
+                        }
+                    }
+
+                    guard self.isCurrent(session), !Task.isCancelled else {
+                        return TranscriptCleanupResult(text: composed, succeeded: false)
+                    }
+
                     var output = ""
                     var succeeded = true
-                    let hasSnippets = parts.contains { if case .verbatim = $0 { return true }; return false }
-                    for part in parts {
-                        guard self.isCurrent(session), !Task.isCancelled else {
-                            return TranscriptCleanupResult(text: composed, succeeded: false)
-                        }
+                    for (index, part) in parts.enumerated() {
                         switch part {
                         case .verbatim: output += part.text
                         case .transcript(let text):
-                            // Preserve spacing at snippet boundaries even when a
-                            // cleaner trims its input or rewrites all of the prose.
-                            let body = hasSnippets ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
-                            guard !body.isEmpty else { output += text; continue }
-                            let result = await self.cleanup(.init(
-                                generation: session.generation, text: body, context: session.context
-                            ))
-                            succeeded = succeeded && result.succeeded
+                            guard let cleaned = cleanedByPartIndex[index] else {
+                                output += text
+                                continue
+                            }
+                            succeeded = succeeded && cleaned.succeeded
                             if hasSnippets {
                                 let leading = text.prefix(while: { $0.isWhitespace })
                                 let trailing = text.reversed().prefix(while: { $0.isWhitespace }).reversed()
-                                output += leading + result.text.trimmingCharacters(in: .whitespacesAndNewlines) + String(trailing)
+                                output += leading + cleaned.text.trimmingCharacters(in: .whitespacesAndNewlines) + String(trailing)
                             } else {
-                                output += result.text
+                                output += cleaned.text
                             }
                         }
                     }
@@ -773,6 +910,7 @@ final class DictationSessionPipeline {
     private func complete(_ session: Session, with outcome: DictationSessionOutcome) {
         guard isCurrent(session) else { return }
         session.previewLifetime?.invalidate()
+        session.hudChunkLifetime?.invalidate()
         for lifetime in session.inferenceLifetimes.values { lifetime.invalidate() }
         session.releaseTimeout?.cancel()
         session.releaseTimeout = nil
@@ -837,9 +975,10 @@ final class DictationSessionPipeline {
         defer { session.inferenceLifetimes.removeValue(forKey: id) }
         var request = request
         request.lifetime = lifetime
-        // A preview runs every second. Keeping its audio and text would bloat
-        // the opt-in diagnostic archive, so only the trace sees it.
-        let diagnostics = request.segment == .preview ? nil : session.diagnostics
+        // Disposable HUD requests (previews and HUD-only chunks) never reach
+        // the final transcript. Keeping their audio and text would bloat the
+        // opt-in diagnostic archive, so only the trace sees them.
+        let diagnostics = request.purpose.preview != nil ? nil : session.diagnostics
         diagnostics?.record(.init(stage: "transcriptionRequest", segment: request.segment, sampleCount: request.samples.count))
         session.trace?.record(.transcriptionRequested, fields: [.samples: Double(request.samples.count)], segment: request.segment)
         func recordOutcome(traceStatus: DictationTrace.Status, diagnosticText: String, diagnosticStatus: String) {
@@ -888,6 +1027,8 @@ final class DictationSessionPipeline {
             session.trace?.record(.cancellationRequested)
             session.previewTask?.cancel()
             session.previewTask = nil
+            session.hudChunkTask?.cancel()
+            session.hudChunkTask = nil
             session.activeTask?.cancel()
             session.activeTask = nil
             session.pendingChunks.removeAll()

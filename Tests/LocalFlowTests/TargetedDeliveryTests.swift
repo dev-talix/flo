@@ -403,6 +403,26 @@ final class TargetedDeliveryTests: XCTestCase {
         XCTAssertFalse(harness.delivery.isBusy)
     }
 
+    func testDirectInsertDrainsQueuedDeliveriesImmediatelyWithoutClipboard() {
+        let harness = DeliveryHarness(test: self)
+        let initialChangeCount = harness.board.changeCount
+        harness.board.onSnapshot = { XCTFail("Direct insertion must not snapshot clipboard") }
+        var directInserted: [String] = []
+        harness.directInsert = { text, _ in
+            directInserted.append(text)
+            return true
+        }
+
+        harness.enqueueCommands(["first", "second", "third"])
+
+        XCTAssertEqual(directInserted, ["first", "second", "third"])
+        XCTAssertTrue(harness.sent.isEmpty)
+        XCTAssertEqual(harness.results, [.dispatched, .dispatched, .dispatched])
+        XCTAssertEqual(harness.board.changeCount, initialChangeCount)
+        XCTAssertEqual(harness.board.string(forType: .string), "user clipboard")
+        XCTAssertFalse(harness.delivery.isBusy)
+    }
+
     private func settle() async { for _ in 0..<50 { await Task.yield() } }
 
     private func waitUntil(_ condition: () -> Bool) async {
@@ -462,6 +482,7 @@ private final class DeliveryHarness {
     var time: TimeInterval = 100
     var failNextPaste = false
     var secureInput = false
+    var directInsert: (@MainActor (String, TextInjector.CommandTarget?) -> Bool)?
     var finishTyping: ((Bool) -> Void)?
     let speech = [Float](repeating: 0.2, count: 16_000)
     let configuration = DictationDelivery.Configuration(context: .init(
@@ -481,7 +502,7 @@ private final class DeliveryHarness {
             }, now: { self.time }, schedule: { _, work in self.scheduled.append(work) }, typeText: { text, finish in
                 self.typed.append(text)
                 self.finishTyping = finish
-            }, onReadyForNext: ready, completion: { result in
+            }, directInsert: directInsert, onReadyForNext: ready, completion: { result in
                 self.results.append(result)
                 complete()
             })

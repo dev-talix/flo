@@ -230,6 +230,108 @@ final class PreviewInferenceBudgetTests: XCTestCase {
         XCTAssertTrue(loaded)
     }
 
+    func testParakeetReleaseEvictsQueuedHudChunkAndDecodesAuthoritativeFullUtterance() async throws {
+        let engine = BudgetEngine()
+        let transcriber = Transcriber(modelLoader: { _, _ in engine })
+        try await transcriber.load(model: TranscriptionModel.parakeetV3ID)
+        let active = Task { try await transcriber.transcribe(samples: [1]) }
+        await expectEventually { await engine.calls.count == 1 }
+
+        var outcomes: [DictationSessionOutcome] = []
+        var partials: [String] = []
+        var submitted: [(segment: DictationTranscriptionSegment, isPreview: Bool)] = []
+        let pipeline = DictationSessionPipeline(
+            transcribe: { request in
+                submitted.append((request.segment, request.purpose.preview != nil))
+                return try await transcriber.transcribe(request)
+            },
+            cleanup: { .init(text: $0.text, succeeded: true) },
+            onOutcome: { outcomes.append($0) },
+            onPartialTranscript: { _, text in partials.append(text) }
+        )
+        let parakeet = DictationSessionContext(
+            cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
+            incrementalCadence: .forModel(TranscriptionModel.parakeetV3ID, liveTranscript: true)
+        )
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+
+        pipeline.begin(generation: 1, context: parakeet)
+        pipeline.processIncrementalSnapshot(generation: 1, samples: snapshot)
+        await expectEventually { await transcriber.waitingInferenceCount == 1 }
+        XCTAssertEqual(submitted.map(\.segment), [.incrementalChunk(index: 0)])
+        XCTAssertEqual(submitted.map(\.isPreview), [true])
+
+        pipeline.release(generation: 1, fullSamples: snapshot)
+        await expectEventually {
+            guard submitted.last?.segment == .fullUtterance else { return false }
+            return await transcriber.waitingInferenceCount == 1
+        }
+        let loadedWhileWaiting = await transcriber.isLoaded
+        XCTAssertTrue(loadedWhileWaiting)
+
+        await engine.finishFirst()
+        _ = try await active.value
+        await expectEventually { outcomes.count == 1 }
+        for _ in 0..<100 { await Task.yield() }
+
+        let calls = await engine.calls
+        // Only the prior active call and the authoritative full utterance reached the engine;
+        // the queued Parakeet HUD chunk was evicted before ever executing.
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.map(\.isPreview), [false, false])
+        XCTAssertEqual(calls.last?.samples, snapshot)
+        XCTAssertEqual(outcomes, [.finalTranscript(generation: 1, text: "final words")])
+        XCTAssertTrue(partials.isEmpty)
+        let loadedAfterReturn = await transcriber.isLoaded
+        XCTAssertTrue(loadedAfterReturn)
+    }
+
+    func testParakeetReleaseQueuesAuthoritativeFullUtteranceWhileHudChunkRunsWithoutRescoring() async throws {
+        let engine = BudgetEngine()
+        let transcriber = Transcriber(modelLoader: { _, _ in engine })
+        try await transcriber.load(model: TranscriptionModel.parakeetV3ID)
+
+        var outcomes: [DictationSessionOutcome] = []
+        var partials: [String] = []
+        let pipeline = DictationSessionPipeline(
+            transcribe: { try await transcriber.transcribe($0) },
+            cleanup: { .init(text: $0.text, succeeded: true) },
+            onOutcome: { outcomes.append($0) },
+            onPartialTranscript: { _, text in partials.append(text) }
+        )
+        let parakeet = DictationSessionContext(
+            cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
+            incrementalCadence: .forModel(TranscriptionModel.parakeetV3ID, liveTranscript: true)
+        )
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+
+        pipeline.begin(generation: 1, context: parakeet)
+        pipeline.processIncrementalSnapshot(generation: 1, samples: snapshot)
+        await expectEventually { await engine.calls.count == 1 }
+        let inFlight = await engine.calls
+        XCTAssertEqual(inFlight.map(\.isPreview), [true])
+
+        pipeline.release(generation: 1, fullSamples: snapshot)
+        // Release queues full utterance immediately while the HUD chunk finishes warmly.
+        await expectEventually { await transcriber.waitingInferenceCount == 1 }
+        let stillLoaded = await transcriber.isLoaded
+        XCTAssertTrue(stillLoaded, "Release must not quarantine the engine for an in-flight HUD chunk")
+
+        await engine.finishFirst()
+        await expectEventually { outcomes.count == 1 }
+        let calls = await engine.calls
+        XCTAssertEqual(calls.map(\.isPreview), [true, false])
+        XCTAssertEqual(calls.last?.samples, snapshot)
+        XCTAssertEqual(outcomes, [.finalTranscript(generation: 1, text: "final words")])
+        XCTAssertTrue(partials.isEmpty)
+    }
+
     func testWhisperPreviewHasNoTemperatureFallbacksAndFinalOptionsStayUnchanged() throws {
         let final = WhisperEngine.decodingOptions(lowEnergy: false, purpose: .authoritative)
         let preview = WhisperEngine.decodingOptions(lowEnergy: false, purpose: .preview(TranscriptionLifetime()))

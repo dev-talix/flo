@@ -276,4 +276,75 @@ final class DiagnosticsArchiveTests: XCTestCase {
         XCTAssertThrowsError(try archive.record(event(), environment: "timing_environment {}"))
         XCTAssertThrowsError(try archive.read())
     }
+
+    func testAsyncStartSessionDoesNotBlockCallerAndSerializesSubsequentOperations() throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [String] = []
+            var afterRecoveryRanOnMainThread: Bool?
+
+            func append(_ event: String) {
+                lock.lock()
+                events.append(event)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return events
+            }
+        }
+
+        DiagLog.flush()
+        let recoveryStarted = DispatchSemaphore(value: 0)
+        let allowRecoveryToFinish = DispatchSemaphore(value: 0)
+        let queuedSyncFinished = DispatchSemaphore(value: 0)
+        let recorder = Recorder()
+        let marker = "async-session-order-\(UUID().uuidString)"
+        var released = false
+        defer {
+            if !released { allowRecoveryToFinish.signal() }
+            DiagLog.flush()
+        }
+
+        // Calling startSession must return immediately without waiting for recovery/afterRecovery.
+        DiagLog.startSession {
+            recorder.afterRecoveryRanOnMainThread = Thread.isMainThread
+            recoveryStarted.signal()
+            _ = allowRecoveryToFinish.wait(timeout: .now() + 5)
+            recorder.append("afterRecoveryFinished")
+        }
+        recorder.append("callerReturned")
+
+        XCTAssertEqual(recoveryStarted.wait(timeout: .now() + 2), .success)
+
+        // Operations submitted while startSession is still running must queue behind it.
+        DiagLog.log("%@", marker)
+        DispatchQueue.global().async {
+            DiagLog.flush()
+            recorder.append("queuedSyncFinished")
+            queuedSyncFinished.signal()
+        }
+
+        XCTAssertEqual(queuedSyncFinished.wait(timeout: .now() + 0.05), .timedOut)
+        let midRunLog = (try? String(contentsOf: DiagLog.fileURL, encoding: .utf8)) ?? ""
+        XCTAssertFalse(midRunLog.contains(marker))
+
+        released = true
+        allowRecoveryToFinish.signal()
+
+        XCTAssertEqual(queuedSyncFinished.wait(timeout: .now() + 2), .success)
+        DiagLog.flush()
+
+        XCTAssertEqual(recorder.afterRecoveryRanOnMainThread, false)
+        XCTAssertEqual(recorder.snapshot(), ["callerReturned", "afterRecoveryFinished", "queuedSyncFinished"])
+
+        let finalLog = try String(contentsOf: DiagLog.fileURL, encoding: .utf8)
+        let sessionRange = try XCTUnwrap(finalLog.range(of: "=== LocalFlow session start (pid ", options: .backwards))
+        let environmentRange = try XCTUnwrap(finalLog.range(of: "timing_environment ", options: .backwards))
+        let markerRange = try XCTUnwrap(finalLog.range(of: marker))
+        XCTAssertLessThan(sessionRange.lowerBound, markerRange.lowerBound)
+        XCTAssertLessThan(environmentRange.lowerBound, markerRange.lowerBound)
+    }
 }

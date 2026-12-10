@@ -63,7 +63,7 @@ class LocalAppIdleTests(unittest.TestCase):
         self.check([self.event("hotkeyPressed"), self.event("pasteDispatched", "failed")])
 
     def test_cancelled_skipped_and_typed_results_allow_restart(self):
-        for name in ("cancellationRequested", "injectionSkipped", "typingDispatched"):
+        for name in ("cancellationRequested", "injectionSkipped", "typingDispatched", "accessibilityDispatched"):
             with self.subTest(name=name):
                 self.check([self.event("hotkeyPressed"), self.event(name)])
 
