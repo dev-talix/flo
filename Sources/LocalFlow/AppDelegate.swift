@@ -217,7 +217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return try await self.cleanTranscriptResult(
                     request.text,
                     ollamaModel: request.context.ollamaModel,
-                    profile: request.context.styleProfile
+                    profile: request.context.styleProfile,
+                    customPrompt: request.context.customStylePrompt
                 )
             } catch is CancellationError {
                 return TranscriptCleanupResult(text: request.text, succeeded: false)
@@ -380,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startHotkey()
         // Command mode's hotkey gate needs Ollama reachability even when
         // cleanup is off, so the probe runs for either feature.
-        if Settings.cleanupEnabled || Settings.commandModeEnabled {
+        if anyCleanupEnabled || Settings.commandModeEnabled {
             probeOllama()
         }
         Task {
@@ -690,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A model switch mid-recording must not repaint the recording UI.
         if !isRecording { state = .loadingModel }
         let cleanupModel = Settings.ollamaModel
-        let shouldPrewarmCleanup = Settings.cleanupEnabled
+        let shouldPrewarmCleanup = anyCleanupEnabled
         let hadLoadedModel = modelLoaded
         Task {
             do {
@@ -838,12 +839,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trace.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
             .keepMicWarm: Settings.keepMicWarm ? 1 : 0
         ], model: Settings.whisperModel)
-        if Settings.cleanupEnabled {
+        let resolvedStyle = resolveCurrentAppStyle()
+        if resolvedStyle.cleanupEnabled {
             let model = Settings.ollamaModel
-            let profile = AppStyleProfile.current()
+            let profile = resolvedStyle.styleProfile
+            let customPrompt = resolvedStyle.customPrompt
             Task {
                 await DictationTrace.$current.withValue(trace) {
-                    await textModelPolicy.prewarm(model: model, profile: profile)
+                    await textModelPolicy.prewarm(model: model, profile: profile, customPrompt: customPrompt)
                 }
             }
         }
@@ -852,7 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingGeneration += 1
         let generation = recordingGeneration
         let recordingID = UUID()
-        beginDictationSession(recordingID: recordingID)
+        beginDictationSession(recordingID: recordingID, resolvedStyle: resolvedStyle)
         // Enqueue hardware startup before doing menu/HUD work on the main
         // thread. A warm microphone can now begin delivering immediately
         // while the visual state is updated in parallel. The "speak now"
@@ -997,15 +1000,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let maxRecordingSeconds: TimeInterval = 300
 
-    private func captureDictationContext() -> DictationSessionContext {
-        DictationSessionContext(
-            cleanupEnabled: Settings.cleanupEnabled,
-            styleProfile: AppStyleProfile.current(),
+    private var anyCleanupEnabled: Bool {
+        Settings.cleanupEnabled || Settings.appDictationRules.contains { $0.cleanupMode == .polished }
+    }
+
+    private func resolveCurrentAppStyle() -> ResolvedDictationStyle {
+        AppDictationRule.resolve(
+            forBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            defaultCleanup: Settings.cleanupEnabled,
+            defaultLiteralFormatting: Settings.literalFormatting,
+            rules: Settings.appDictationRules
+        )
+    }
+
+    private func captureDictationContext(
+        resolvedStyle: ResolvedDictationStyle? = nil
+    ) -> DictationSessionContext {
+        let style = resolvedStyle ?? resolveCurrentAppStyle()
+        return DictationSessionContext(
+            cleanupEnabled: style.cleanupEnabled,
+            styleProfile: style.styleProfile,
             corrections: Settings.corrections,
             snippets: Settings.snippets,
-            literalFormatting: Settings.literalFormatting,
+            literalFormatting: style.literalFormatting,
             ollamaModel: Settings.ollamaModel,
-            incrementalCadence: .forModel(Settings.whisperModel, liveTranscript: Settings.liveTranscript)
+            incrementalCadence: .forModel(Settings.whisperModel, liveTranscript: Settings.liveTranscript),
+            customStylePrompt: style.customPrompt
         )
     }
 
@@ -1029,9 +1049,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ))
     }
 
-    private func beginDictationSession(recordingID: UUID) {
+    private func beginDictationSession(recordingID: UUID, resolvedStyle: ResolvedDictationStyle? = nil) {
         cancelActiveDictationSession()
-        let context = captureDictationContext()
+        let context = captureDictationContext(resolvedStyle: resolvedStyle)
         let generation = dictationDelivery.begin(.init(
             context: context,
             trace: activeDictationTrace,
@@ -1379,12 +1399,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func cleanTranscriptResult(
         _ text: String,
         ollamaModel: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String? = nil
     ) async throws -> TranscriptCleanupResult {
         let result = try await textModelPolicy.cleanup(
             text,
             model: ollamaModel,
-            profile: profile
+            profile: profile,
+            customPrompt: customPrompt
         )
         mirrorOllamaReachability()
         if !result.succeeded {
@@ -1970,7 +1992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
-        if Settings.cleanupEnabled || Settings.commandModeEnabled { probeOllama() }
+        if anyCleanupEnabled || Settings.commandModeEnabled { probeOllama() }
         rebuildRecentDictationsMenu()
         rebuildMicrophoneMenu()
         refreshQuickActionChecks()

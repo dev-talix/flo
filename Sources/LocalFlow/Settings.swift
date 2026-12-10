@@ -44,6 +44,7 @@ enum Settings {
         static let commandModeEnabled = "commandModeEnabled"
         static let snippets = "snippets"
         static let verbatimSnippets = "verbatimSnippets"
+        static let appDictationRules = "appDictationRules"
         static let automaticUpdates = "automaticUpdates"
         static let loginItemSetupDone = "loginItemSetupDone"
         static let onboardingCompleted = "onboardingCompleted"
@@ -215,6 +216,23 @@ enum Settings {
         } else {
             defaults.removeObject(forKey: Key.verbatimSnippets)
         }
+    }
+
+    /// Per-app overrides for cleanup mode, literal formatting, writing style,
+    /// and optional extra cleanup instructions. Stored as JSON in UserDefaults.
+    static var appDictationRules: [AppDictationRule] {
+        get { loadAppDictationRules(from: defaults) }
+        set { storeAppDictationRules(newValue, in: defaults) }
+    }
+
+    static func loadAppDictationRules(from defaults: UserDefaults) -> [AppDictationRule] {
+        guard let data = defaults.data(forKey: Key.appDictationRules) else { return [] }
+        return (try? JSONDecoder().decode([AppDictationRule].self, from: data)) ?? []
+    }
+
+    static func storeAppDictationRules(_ rules: [AppDictationRule], in defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(rules) else { return }
+        defaults.set(data, forKey: Key.appDictationRules)
     }
 
     /// Check for and install new versions in the background. Sparkle keeps

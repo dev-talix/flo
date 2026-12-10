@@ -63,6 +63,7 @@ struct DictationSessionContext {
     var literalFormatting: Bool = false
     var ollamaModel: String = ""
     var incrementalCadence: IncrementalCadence = .whisper
+    var customStylePrompt: String? = nil
 }
 
 enum DictationTranscriptionSegment: Equatable, Codable, Sendable {

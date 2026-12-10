@@ -29,6 +29,32 @@ struct SnippetPair: Identifiable, Equatable {
     var expansion: String
 }
 
+/// One currently running GUI application offered in the per-app rules picker.
+struct RunningAppOption: Identifiable, Hashable {
+    let bundleID: String
+    let name: String
+    var id: String { bundleID }
+
+    @MainActor
+    static func current() -> [RunningAppOption] {
+        var seen: Set<String> = []
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> RunningAppOption? in
+                guard let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !bundleID.isEmpty else { return nil }
+                let key = bundleID.lowercased()
+                guard seen.insert(key).inserted else { return nil }
+                let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return RunningAppOption(
+                    bundleID: bundleID,
+                    name: (name?.isEmpty == false ? name! : bundleID)
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}
+
 // MARK: - Model
 
 /// Observable settings-window state. SettingsApplication validates and
@@ -39,10 +65,12 @@ final class SettingsModel: ObservableObject {
 
     private let settingsApplication: SettingsApplication
     private let historyWriter: DictationHistoryWriter
+    private let appRulesDefaults: UserDefaults
     private let textModelPolicy: LocalTextModelPolicy
     private let onRepolish: RepolishHandler?
     private let copyToPasteboard: @MainActor (String) -> Void
     private var isSynchronizingApplicationValues = false
+    private var isLoadingAppRules = false
     private var historyPaneVisible = false
     private var lastHistorySearchQuery = ""
     private var historySearchGeneration = 0
@@ -91,6 +119,65 @@ final class SettingsModel: ObservableObject {
         snippets.removeAll { $0.id == id }
     }
 
+    @Published var appRules: [AppDictationRule] = [] {
+        didSet {
+            guard oldValue != appRules, !isLoadingAppRules else { return }
+            Settings.storeAppDictationRules(appRules, in: appRulesDefaults)
+        }
+    }
+
+    func addAppRule(_ rule: AppDictationRule) {
+        let trimmedPrefix = rule.bundleIDPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKey = AppDictationRule.normalizedBundleIDPrefix(trimmedPrefix)
+        guard !targetKey.isEmpty else { return }
+        let trimmedName = rule.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRule = AppDictationRule(
+            id: rule.id,
+            appName: trimmedName.isEmpty ? trimmedPrefix : trimmedName,
+            bundleIDPrefix: trimmedPrefix,
+            cleanupMode: rule.cleanupMode,
+            literalFormatting: rule.literalFormatting,
+            styleProfile: rule.styleProfile,
+            customPrompt: rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        var updated = appRules
+        if let existingIndex = updated.firstIndex(where: {
+            AppDictationRule.normalizedBundleIDPrefix($0.bundleIDPrefix) == targetKey
+        }) {
+            updated[existingIndex] = normalizedRule
+        } else {
+            updated.append(normalizedRule)
+        }
+        appRules = updated
+    }
+
+    func updateAppRule(_ rule: AppDictationRule) {
+        let trimmedPrefix = rule.bundleIDPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKey = AppDictationRule.normalizedBundleIDPrefix(trimmedPrefix)
+        guard !targetKey.isEmpty else { return }
+        guard let index = appRules.firstIndex(where: { $0.id == rule.id }) else { return }
+        let trimmedName = rule.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRule = AppDictationRule(
+            id: rule.id,
+            appName: trimmedName.isEmpty ? trimmedPrefix : trimmedName,
+            bundleIDPrefix: trimmedPrefix,
+            cleanupMode: rule.cleanupMode,
+            literalFormatting: rule.literalFormatting,
+            styleProfile: rule.styleProfile,
+            customPrompt: rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        var updated = appRules
+        updated[index] = normalizedRule
+        updated.removeAll {
+            $0.id != rule.id && AppDictationRule.normalizedBundleIDPrefix($0.bundleIDPrefix) == targetKey
+        }
+        appRules = updated
+    }
+
+    func removeAppRule(_ id: UUID) {
+        appRules.removeAll { $0.id == id }
+    }
+
     @Published var corrections: [CorrectionPair] = [] {
         didSet {
             forward(
@@ -124,6 +211,7 @@ final class SettingsModel: ObservableObject {
 
     @Published var ollamaReachable = true
     @Published var availableOllamaModels: [String] = []
+    @Published var runningApps: [RunningAppOption] = []
     @Published var devices: [AudioInputDevice] = []
     @Published var systemDefaultName: String?
     @Published var recentDictations: [RecentDictation] = []
@@ -140,16 +228,25 @@ final class SettingsModel: ObservableObject {
     init(
         settingsApplication: SettingsApplication,
         historyWriter: DictationHistoryWriter = DictationHistory.writer,
+        appRulesDefaults: UserDefaults = .standard,
         textModelPolicy: LocalTextModelPolicy? = nil,
         onRepolish: RepolishHandler? = nil,
         copyToPasteboard: @escaping @MainActor (String) -> Void = SettingsModel.writeToGeneralPasteboard
     ) {
         self.settingsApplication = settingsApplication
         self.historyWriter = historyWriter
+        self.appRulesDefaults = appRulesDefaults
         self.textModelPolicy = textModelPolicy ?? .shared
         self.onRepolish = onRepolish
         self.copyToPasteboard = copyToPasteboard
+        isLoadingAppRules = true
+        self.appRules = Settings.loadAppDictationRules(from: appRulesDefaults)
+        isLoadingAppRules = false
         synchronizeApplicationValues()
+    }
+
+    func refreshRunningApps() {
+        runningApps = RunningAppOption.current()
     }
 
     static func writeToGeneralPasteboard(_ text: String) {
@@ -324,6 +421,7 @@ final class SettingsModel: ObservableObject {
         } else {
             systemDefaultName = nil
         }
+        refreshRunningApps()
         // Reflect changes made elsewhere, including first-run registration.
         settingsApplication.refreshLoginItemState()
         synchronizeApplicationValues()
@@ -480,6 +578,133 @@ struct NewSnippetForm: View {
     }
 }
 
+struct AppRuleForm: View {
+    @Binding var appName: String
+    @Binding var bundleIDPrefix: String
+    @Binding var cleanupMode: AppDictationRule.CleanupOverride
+    @Binding var literalFormatting: AppDictationRule.ToggleOverride
+    @Binding var styleProfile: AppStyleProfile?
+    @Binding var customPrompt: String
+    let runningApps: [RunningAppOption]
+    let isEditing: Bool
+    let onRefreshRunningApps: () -> Void
+    let onCancelEdit: () -> Void
+    let onSave: () -> Void
+
+    private var canSave: Bool {
+        !AppDictationRule.normalizedBundleIDPrefix(bundleIDPrefix).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Menu("Choose running app…") {
+                    if runningApps.isEmpty {
+                        Text("No running apps found")
+                    } else {
+                        ForEach(runningApps) { app in
+                            Button("\(app.name) (\(app.bundleID))") {
+                                appName = app.name
+                                bundleIDPrefix = app.bundleID
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                Button(action: onRefreshRunningApps) {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh running apps")
+                .accessibilityLabel("Refresh running apps")
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("App name")
+                        .font(.subheadline.weight(.medium))
+                    TextField("App name", text: $appName, prompt: Text("e.g. Terminal"))
+                        .textFieldStyle(.roundedBorder)
+                        .labelsHidden()
+                        .accessibilityLabel("App name")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bundle ID or prefix")
+                        .font(.subheadline.weight(.medium))
+                    TextField("Bundle ID or prefix", text: $bundleIDPrefix, prompt: Text("e.g. com.apple.Terminal"))
+                        .textFieldStyle(.roundedBorder)
+                        .labelsHidden()
+                        .accessibilityLabel("Bundle ID or prefix")
+                }
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    Text("Cleanup")
+                        .font(.subheadline.weight(.medium))
+                        .gridColumnAlignment(.leading)
+                    Picker("Cleanup", selection: $cleanupMode) {
+                        ForEach(AppDictationRule.CleanupOverride.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow {
+                    Text("Literal formatting")
+                        .font(.subheadline.weight(.medium))
+                    Picker("Literal formatting", selection: $literalFormatting) {
+                        ForEach(AppDictationRule.ToggleOverride.allCases, id: \.self) { toggle in
+                            Text(toggle.label).tag(toggle)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow {
+                    Text("Style")
+                        .font(.subheadline.weight(.medium))
+                    Picker("Style", selection: $styleProfile) {
+                        Text("Automatic").tag(nil as AppStyleProfile?)
+                        Divider()
+                        ForEach(AppStyleProfile.allCases, id: \.self) { profile in
+                            Text(profile.label).tag(Optional(profile))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Custom cleanup instruction")
+                    .font(.subheadline.weight(.medium))
+                TextField(
+                    "Custom cleanup instruction",
+                    text: $customPrompt,
+                    prompt: Text("Optional, e.g. Keep responses terse with no greeting"),
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .lineLimit(2...4)
+                .accessibilityLabel("Custom cleanup instruction")
+            }
+
+            HStack {
+                Spacer()
+                if isEditing {
+                    Button("Cancel", action: onCancelEdit)
+                }
+                Button(isEditing ? "Save rule" : "Add rule", action: onSave)
+                    .disabled(!canSave)
+            }
+        }
+    }
+}
+
 enum SettingsPane: String, CaseIterable, Identifiable {
     case general = "General"
     case dictation = "Dictation"
@@ -521,6 +746,13 @@ struct SettingsView: View {
     @State private var diagnosticFileError: String?
     @State private var newSnippetTrigger = ""
     @State private var newSnippetExpansion = ""
+    @State private var editingAppRuleID: UUID?
+    @State private var ruleAppName = ""
+    @State private var ruleBundleIDPrefix = ""
+    @State private var ruleCleanupMode: AppDictationRule.CleanupOverride = .inherit
+    @State private var ruleLiteralFormatting: AppDictationRule.ToggleOverride = .inherit
+    @State private var ruleStyleProfile: AppStyleProfile? = nil
+    @State private var ruleCustomPrompt = ""
     @State private var historySearchQuery = ""
 
     private var cleanupLabel: String {
@@ -760,14 +992,15 @@ struct SettingsView: View {
     }
 
     private var cleanupPane: some View {
-        Form {
+        let usesCleanup = model.cleanupEnabled || model.appRules.contains { $0.cleanupMode == .polished }
+        return Form {
             Section {
                 Picker("Dictation finish", selection: $model.cleanupEnabled) {
                     Text("Fast").tag(false)
                     Text("Polished").tag(true)
                 }
                 captionFooter(cleanupLabel)
-                if model.cleanupEnabled && !AppleIntelligenceCleaner.isAvailable && !model.ollamaReachable {
+                if usesCleanup && !AppleIntelligenceCleaner.isAvailable && !model.ollamaReachable {
                     warningBanner("Ollama isn't running — raw transcripts will be pasted until it's back.")
                 }
             } header: {
@@ -783,8 +1016,117 @@ struct SettingsView: View {
             } footer: {
                 captionFooter("s1-mini is a small model built specifically for cleaning up dictation. Any other model works as a general cleaner.")
             }
+
+            Section {
+                ForEach(model.appRules) { rule in
+                    appRuleRow(rule)
+                }
+                AppRuleForm(
+                    appName: $ruleAppName,
+                    bundleIDPrefix: $ruleBundleIDPrefix,
+                    cleanupMode: $ruleCleanupMode,
+                    literalFormatting: $ruleLiteralFormatting,
+                    styleProfile: $ruleStyleProfile,
+                    customPrompt: $ruleCustomPrompt,
+                    runningApps: model.runningApps,
+                    isEditing: editingAppRuleID != nil,
+                    onRefreshRunningApps: { model.refreshRunningApps() },
+                    onCancelEdit: { resetAppRuleForm() },
+                    onSave: { saveAppRule() }
+                )
+            } header: {
+                Text("App-specific rules")
+            } footer: {
+                captionFooter("Override cleanup mode, literal formatting, writing style, or cleanup guidance for specific apps. Matches an exact bundle ID or a dot-separated prefix (such as com.jetbrains); the longest match wins. Custom cleanup instructions apply to Apple Intelligence and instruct Ollama models.")
+            }
         }
         .formStyle(.grouped)
+        .onAppear { model.refreshRunningApps() }
+    }
+
+    private func appRuleRow(_ rule: AppDictationRule) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(rule.appName)
+                        .font(.body.weight(.medium))
+                    Text(rule.bundleIDPrefix)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text(rule.overrideSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                let prompt = rule.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prompt.isEmpty {
+                    Text("“\(prompt)”")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                beginEditingAppRule(rule)
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.borderless)
+            .help("Edit this rule")
+            .accessibilityLabel("Edit rule for \(rule.appName)")
+            Button {
+                if editingAppRuleID == rule.id {
+                    resetAppRuleForm()
+                }
+                model.removeAppRule(rule.id)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("Remove this rule")
+            .accessibilityLabel("Remove rule for \(rule.appName)")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func beginEditingAppRule(_ rule: AppDictationRule) {
+        editingAppRuleID = rule.id
+        ruleAppName = rule.appName
+        ruleBundleIDPrefix = rule.bundleIDPrefix
+        ruleCleanupMode = rule.cleanupMode
+        ruleLiteralFormatting = rule.literalFormatting
+        ruleStyleProfile = rule.styleProfile
+        ruleCustomPrompt = rule.customPrompt
+    }
+
+    private func resetAppRuleForm() {
+        editingAppRuleID = nil
+        ruleAppName = ""
+        ruleBundleIDPrefix = ""
+        ruleCleanupMode = .inherit
+        ruleLiteralFormatting = .inherit
+        ruleStyleProfile = nil
+        ruleCustomPrompt = ""
+    }
+
+    private func saveAppRule() {
+        let rule = AppDictationRule(
+            id: editingAppRuleID ?? UUID(),
+            appName: ruleAppName,
+            bundleIDPrefix: ruleBundleIDPrefix,
+            cleanupMode: ruleCleanupMode,
+            literalFormatting: ruleLiteralFormatting,
+            styleProfile: ruleStyleProfile,
+            customPrompt: ruleCustomPrompt
+        )
+        if editingAppRuleID != nil {
+            model.updateAppRule(rule)
+        } else {
+            model.addAppRule(rule)
+        }
+        resetAppRuleForm()
     }
 
     /// Installed Ollama models as a menu; falls back to a free text field

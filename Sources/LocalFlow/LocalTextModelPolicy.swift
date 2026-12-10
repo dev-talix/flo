@@ -15,14 +15,34 @@ protocol AppleTextModelBackend: AnyObject {
     var isAvailable: Bool { get }
 
     func cleanup(_ text: String, profile: AppStyleProfile) async throws -> TextModelGeneration
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration
     func command(system: String, prompt: String) async throws -> TextModelGeneration
     func prewarm()
     func prewarm(profile: AppStyleProfile)
+    func prewarm(profile: AppStyleProfile, customPrompt: String?)
 }
 
 extension AppleTextModelBackend {
     func prewarm(profile: AppStyleProfile) {
         prewarm()
+    }
+
+    func prewarm(profile: AppStyleProfile, customPrompt: String?) {
+        prewarm(profile: profile)
+    }
+}
+
+extension AppleTextModelBackend {
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await cleanup(text, profile: profile)
     }
 }
 
@@ -32,6 +52,13 @@ protocol OllamaTextModelBackend: AnyObject {
         _ text: String,
         model: String,
         profile: AppStyleProfile
+    ) async throws -> TextModelGeneration
+
+    func cleanup(
+        _ text: String,
+        model: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
     ) async throws -> TextModelGeneration
 
     func command(
@@ -47,6 +74,15 @@ protocol OllamaTextModelBackend: AnyObject {
 }
 
 extension OllamaTextModelBackend {
+    func cleanup(
+        _ text: String,
+        model: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await cleanup(text, model: model, profile: profile)
+    }
+
     func probe() async throws { throw URLError(.unsupportedURL) }
     func installedModels() async throws -> [String] { throw URLError(.unsupportedURL) }
 }
@@ -130,13 +166,18 @@ final class LocalTextModelPolicy {
     func cleanup(
         _ rawText: String,
         model: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String? = nil
     ) async throws -> TranscriptCleanupResult {
         let trace = DictationTrace.current
         if apple.isAvailable {
             do {
                 trace?.record(.appleStarted)
-                let generation = try await apple.cleanup(rawText, profile: profile)
+                let generation = try await apple.cleanup(
+                    rawText,
+                    profile: profile,
+                    customPrompt: customPrompt
+                )
                 try Task.checkCancellation()
                 DictationDiagnosticStore.Recording.current?.record(.init(
                     stage: "cleanupCandidate", text: generation.text,
@@ -155,7 +196,12 @@ final class LocalTextModelPolicy {
         }
 
         do {
-            return try await ollamaCleanup(rawText, model: model, profile: profile)
+            return try await ollamaCleanup(
+                rawText,
+                model: model,
+                profile: profile,
+                customPrompt: customPrompt
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -204,14 +250,20 @@ final class LocalTextModelPolicy {
     private func ollamaCleanup(
         _ rawText: String,
         model: String,
-        profile: AppStyleProfile
+        profile: AppStyleProfile,
+        customPrompt: String?
     ) async throws -> TranscriptCleanupResult {
         let trace = DictationTrace.current
         let resolvedModel = await resolvedOllamaModel(model)
         let generation: TextModelGeneration
         do {
             trace?.record(.ollamaStarted, fields: DictationTrace.runtimeFields(), model: resolvedModel)
-            generation = try await ollama.cleanup(rawText, model: resolvedModel, profile: profile)
+            generation = try await ollama.cleanup(
+                rawText,
+                model: resolvedModel,
+                profile: profile,
+                customPrompt: customPrompt
+            )
             DictationDiagnosticStore.Recording.current?.record(.init(
                 stage: "cleanupCandidate", text: generation.text,
                 status: String(describing: generation.finishReason), model: resolvedModel))
@@ -306,7 +358,11 @@ final class LocalTextModelPolicy {
         return resolvedModel
     }
 
-    func prewarm(model: String, profile: AppStyleProfile = .general) async {
+    func prewarm(
+        model: String,
+        profile: AppStyleProfile = .general,
+        customPrompt: String? = nil
+    ) async {
         let trace = DictationTrace.current
         trace?.record(.prewarmStarted, model: model)
         var status: DictationTrace.Status?
@@ -329,7 +385,7 @@ final class LocalTextModelPolicy {
 
         if key == .apple {
             status = .apple
-            apple.prewarm(profile: profile)
+            apple.prewarm(profile: profile, customPrompt: customPrompt)
             return
         }
 
