@@ -269,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return processingCount > 0 ? .processing : .idle
     }
     private var hotkeyActive = false
+    private var isHandsFreeLocked = false
     private var modelLoaded = false
     private var lastLatencyMs: Int?
 
@@ -453,6 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let transcriber = self?.transcriber else { return }
                     Task { await transcriber.setVocabulary(terms) }
                 },
+                applyHandsFreeDoubleTap: { [weak self] enabled in
+                    self?.hotkey.handsFreeEnabled = enabled
+                    self?.refreshStatusUI()
+                },
                 applySpeechLanguage: { [weak self] language in
                     guard let transcriber = self?.transcriber else { return }
                     Task { await transcriber.setLanguage(language) }
@@ -605,8 +610,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startHotkey() {
         hotkey.key = Settings.hotkey
+        hotkey.handsFreeEnabled = Settings.handsFreeDoubleTap
         hotkey.onPress = { [weak self] in self?.hotkeyPressed() }
         hotkey.onRelease = { [weak self] in self?.hotkeyReleased() }
+        hotkey.onLockChanged = { [weak self] locked in self?.hotkeyLockChanged(locked) }
         hotkey.onTapDied = { [weak self] in self?.hotkeyTapDied() }
         cancelKey.onCancel = { [weak self] in self?.cancelFromKeyboard() }
         attemptHotkeyStart()
@@ -646,6 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// dead tap, so end any recording in progress, then rebuild the tap.
     private func hotkeyTapDied() {
         DiagLog.log("hotkey tap stopped delivering events — rebuilding it")
+        hotkey.cancelHold()
         if isRecording { hotkeyReleased() }
         hotkeyActive = false
         attemptHotkeyStart()
@@ -898,14 +906,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }, onRuntimeFailure: { [weak self] failure in
             guard failure.recordingID == recordingID else { return }
             DispatchQueue.main.async {
-                self?.handleCaptureFailure(failure.error, generation: generation,
+                self?.failRecordingCapture(failure.error, generation: generation,
                                            dictationGeneration: dictationGeneration,
                                            summary: "Microphone stopped")
             }
         }) { [weak self] error in
             guard let self else { return }
             if let error {
-                self.handleCaptureFailure(error, generation: generation,
+                self.failRecordingCapture(error, generation: generation,
                                           dictationGeneration: dictationGeneration,
                                           summary: "Couldn't start the microphone")
                 return
@@ -926,8 +934,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxRecordingSeconds) { [weak self] in
             guard let self, self.isRecording, generation == self.recordingGeneration else { return }
             DiagLog.log("recording reached the %.0fs cap — stopping", Self.maxRecordingSeconds)
+            self.hotkey.cancelHold()
+            self.commandHotkey.cancelHold()
             self.hotkeyReleased()
         }
+    }
+
+    private func hotkeyLockChanged(_ locked: Bool) {
+        let effectiveLocked = locked && isRecording && !recordingIsCommand
+        if locked && !effectiveLocked {
+            hotkey.cancelHold()
+        }
+        guard isHandsFreeLocked != effectiveLocked else { return }
+        isHandsFreeLocked = effectiveLocked
+        if effectiveLocked,
+           let lastError,
+           lastError.summary == "Didn't hear any speech",
+           Date().timeIntervalSince(lastError.at) < 1.0 {
+            self.lastError = nil
+        }
+        refreshStatusUI()
+    }
+
+    private func failRecordingCapture(
+        _ error: Error, generation: Int, dictationGeneration: Int?, summary: String
+    ) {
+        guard generation == recordingGeneration else { return }
+        hotkey.cancelHold()
+        commandHotkey.cancelHold()
+        handleCaptureFailure(error, generation: generation,
+                             dictationGeneration: dictationGeneration, summary: summary)
     }
 
     /// Both startup and terminal stream failures consume the press's UI
@@ -1332,7 +1368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ))
             scheduleFailureRecovery()
         case .insufficientVoice:
-            reportHeardNothing()
+            if !isRecording {
+                reportHeardNothing()
+            }
         }
     }
 
@@ -1615,12 +1653,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var text = "Ready"
                 if let ms = lastLatencyMs { text += " · \(ms)ms" }
                 statusText = text
-                statusMenuItem?.toolTip = "Hold \(hotkey.key.label) to dictate"
+                statusMenuItem?.toolTip = hotkey.handsFreeEnabled
+                    ? "Hold \(hotkey.key.label) to dictate, or double-tap for hands-free"
+                    : "Hold \(hotkey.key.label) to dictate"
             }
         case .recording:
             pose = .talking
-            statusText = "Recording…"
-            statusMenuItem?.toolTip = "Release \(hotkey.key.label) to transcribe"
+            if isHandsFreeLocked {
+                statusText = "Recording (hands-free)…"
+                statusMenuItem?.toolTip = "Tap \(hotkey.key.label) to finish, or press Escape to cancel"
+            } else {
+                statusText = "Recording…"
+                statusMenuItem?.toolTip = "Release \(hotkey.key.label) to transcribe"
+            }
         case .processing:
             pose = .thinking
             statusText = "Transcribing…"

@@ -6,6 +6,137 @@ import CoreGraphics
 /// needs to hand out distinct values, not thread safety.
 nonisolated(unsafe) private var probeMagicCounter = 0
 
+/// Pure gesture state machine for push-to-talk with optional double-tap
+/// hands-free lock. Driven only by physical key transitions and monotonic
+/// timestamps so every timing boundary is deterministically unit-testable.
+struct HandsFreeGesture: Equatable {
+    static let defaultTapMaxDuration: TimeInterval = 0.25
+    static let defaultDoubleTapWindow: TimeInterval = 0.35
+
+    struct Output: Equatable {
+        var press = false
+        var release = false
+        var lockChanged: Bool? = nil
+
+        static let none = Output()
+    }
+
+    enum Phase: Equatable {
+        case idle
+        /// Physical key is currently held for a normal push-to-talk press.
+        case holding(pressedAt: TimeInterval)
+        /// Quick Tap 1 just released; a second press within `doubleTapWindow` locks.
+        case awaitingSecondTap(releasedAt: TimeInterval)
+        /// Hands-free lock is active. `ignoringTapRelease` stays true until Tap 2 releases.
+        case locked(ignoringTapRelease: Bool)
+        /// Stop tap (Tap 3) ended a locked recording; ignore its upcoming release
+        /// so it cannot fire a duplicate release or start a new tap sequence.
+        case ignoringStopRelease
+    }
+
+    let tapMaxDuration: TimeInterval
+    let doubleTapWindow: TimeInterval
+    private(set) var phase: Phase = .idle
+
+    init(
+        tapMaxDuration: TimeInterval = defaultTapMaxDuration,
+        doubleTapWindow: TimeInterval = defaultDoubleTapWindow
+    ) {
+        self.tapMaxDuration = tapMaxDuration
+        self.doubleTapWindow = doubleTapWindow
+    }
+
+    var isLocked: Bool {
+        if case .locked = phase { return true }
+        return false
+    }
+
+    /// Processes a physical key press or release at monotonic `timestamp`.
+    mutating func transition(pressed: Bool, at timestamp: TimeInterval, enabled: Bool) -> Output {
+        if pressed {
+            switch phase {
+            case .idle, .ignoringStopRelease:
+                phase = .holding(pressedAt: timestamp)
+                return Output(press: true)
+            case .holding:
+                return .none
+            case .awaitingSecondTap(let releasedAt):
+                let gap = timestamp - releasedAt
+                if enabled && gap >= 0 && gap <= doubleTapWindow {
+                    phase = .locked(ignoringTapRelease: true)
+                    return Output(press: true, lockChanged: true)
+                }
+                phase = .holding(pressedAt: timestamp)
+                return Output(press: true)
+            case .locked:
+                phase = .ignoringStopRelease
+                return Output(release: true, lockChanged: false)
+            }
+        } else {
+            switch phase {
+            case .idle, .awaitingSecondTap:
+                return .none
+            case .holding(let pressedAt):
+                let duration = timestamp - pressedAt
+                if enabled && duration >= 0 && duration <= tapMaxDuration {
+                    phase = .awaitingSecondTap(releasedAt: timestamp)
+                } else {
+                    phase = .idle
+                }
+                return Output(release: true)
+            case .locked(let ignoringTapRelease):
+                if ignoringTapRelease {
+                    phase = .locked(ignoringTapRelease: false)
+                }
+                return .none
+            case .ignoringStopRelease:
+                phase = .idle
+                return .none
+            }
+        }
+    }
+
+    /// Clears any active hold, lock, or pending double-tap without firing `release`.
+    /// Notifies `lockChanged = false` if a hands-free lock was active.
+    mutating func cancel() -> Output {
+        let wasLocked = isLocked
+        phase = .idle
+        return wasLocked ? Output(lockChanged: false) : .none
+    }
+
+    /// Ends any active push-to-talk hold or hands-free lock and resets to `.idle`
+    /// (used when the monitored key changes mid-session).
+    mutating func endActiveHold() -> Output {
+        switch phase {
+        case .holding:
+            phase = .idle
+            return Output(release: true)
+        case .locked:
+            phase = .idle
+            return Output(release: true, lockChanged: false)
+        case .idle, .awaitingSecondTap, .ignoringStopRelease:
+            phase = .idle
+            return .none
+        }
+    }
+
+    /// Updates hands-free availability mid-session. Disabling while locked ends
+    /// the locked recording and clears lock state cleanly.
+    mutating func setEnabled(_ enabled: Bool) -> Output {
+        guard !enabled else { return .none }
+        switch phase {
+        case .locked(let ignoringTapRelease):
+            phase = ignoringTapRelease ? .ignoringStopRelease : .idle
+            return Output(release: true, lockChanged: false)
+        case .awaitingSecondTap:
+            phase = .idle
+            return .none
+        case .idle, .holding, .ignoringStopRelease:
+            return .none
+        }
+    }
+}
+
 /// Global push-to-talk via a CGEventTap on flagsChanged events.
 /// Hold-to-talk on a bare modifier (Right Option by default) works in any app.
 /// Requires the Accessibility permission.
@@ -57,26 +188,44 @@ final class HotkeyManager {
 
     /// Read from the main thread; the setter forwards the change to the tap
     /// run loop, where the copy the callback actually matches against lives.
-    /// A change mid-hold ends the hold (via `onRelease`) — otherwise the
-    /// release of the old key never matches and the mic stays open.
+    /// A change mid-hold or mid-lock ends the session (via `onRelease`) —
+    /// otherwise the release of the old key never matches and the mic stays open.
     var key: Key {
         get { _key }
         set {
             _key = newValue
             performOnTapRunLoop { [weak self] in
                 guard let self, self.tapKey != newValue else { return }
-                if self.isDown {
-                    self.isDown = false
-                    let release = self.onRelease
-                    DispatchQueue.main.async { release?() }
-                }
+                self.isDown = false
+                let output = self.gesture.endActiveHold()
                 self.tapKey = newValue
+                self.dispatchOutput(output, receivedAt: nil)
             }
         }
     }
     private var _key: Key = .rightOption // main-thread copy for UI reads
+
+    /// Whether double-tapping the hotkey locks recording hands-free.
+    /// Defaults to `false` so independent managers (like Command Mode) stay
+    /// strictly push-to-talk. Disabling mid-lock ends the recording cleanly.
+    var handsFreeEnabled: Bool {
+        get { _handsFreeEnabled }
+        set {
+            _handsFreeEnabled = newValue
+            performOnTapRunLoop { [weak self] in
+                guard let self, self.tapHandsFreeEnabled != newValue else { return }
+                self.tapHandsFreeEnabled = newValue
+                let output = self.gesture.setEnabled(newValue)
+                self.dispatchOutput(output, receivedAt: nil)
+            }
+        }
+    }
+    private var _handsFreeEnabled = false // main-thread copy for UI reads
+
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
+    /// Called on the main queue when hands-free lock engages (`true`) or clears (`false`).
+    var onLockChanged: ((Bool) -> Void)?
     /// Set only while a real event's main-queue handler runs. Synthetic
     /// releases have no hardware timestamp and must not reuse an old one.
     private(set) var callbackUptimeNs: UInt64?
@@ -112,6 +261,8 @@ final class HotkeyManager {
     // Touched only on the tap run loop (see performOnTapRunLoop).
     private var isDown = false
     private var tapKey: Key = .rightOption
+    private var tapHandsFreeEnabled = false
+    private var gesture = HandsFreeGesture()
     private var threadTap: CFMachPort?
     // Main-thread only.
     private var watchdog: Timer?
@@ -285,6 +436,7 @@ final class HotkeyManager {
 
     private func createTap(_ option: CGEventTapOptions, token: Int) -> Bool {
         let initialKey = _key // _key can't change until start() returns
+        let initialHandsFree = _handsFreeEnabled
         guard let host = EventTapThread(
             name: "LocalFlow.HotkeyTap",
             option: option,
@@ -295,7 +447,9 @@ final class HotkeyManager {
                 // Own the initial hold state instead of relying on a previous
                 // tap's teardown having completed within its bounded wait.
                 self.tapKey = initialKey
+                self.tapHandsFreeEnabled = initialHandsFree
                 self.isDown = false
+                self.gesture = HandsFreeGesture()
             },
             handler: { [weak self] type, event, tap in
                 guard let self else { return false }
@@ -377,12 +531,15 @@ final class HotkeyManager {
         return !IsSecureEventInputEnabled()
     }
 
-    /// Forgets an in-progress hold without firing `onRelease`. For sleep /
-    /// session-switch: the release event will never arrive, and stale
-    /// `isDown` state would swallow the next press.
+    /// Forgets an in-progress hold or hands-free lock without firing `onRelease`.
+    /// For Escape, capture failure, sleep, or session-switch: clears locked and
+    /// pending double-tap state and notifies `onLockChanged?(false)` if locked.
     func cancelHold() {
         performOnTapRunLoop { [weak self] in
-            self?.isDown = false
+            guard let self else { return }
+            self.isDown = false
+            let output = self.gesture.cancel()
+            self.dispatchOutput(output, receivedAt: nil)
         }
     }
 
@@ -406,6 +563,8 @@ final class HotkeyManager {
         }
         guard let host = tapHost else {
             isDown = false
+            let output = gesture.cancel()
+            dispatchOutput(output, receivedAt: nil)
             return
         }
         tapHost = nil
@@ -416,6 +575,8 @@ final class HotkeyManager {
         if !host.stop(timeout: 1, beforeInvalidate: { [weak self] in
             if let self, self.threadTap === tap {
                 self.isDown = false
+                let output = self.gesture.cancel()
+                self.dispatchOutput(output, receivedAt: nil)
                 self.threadTap = nil
             }
         }) {
@@ -430,6 +591,56 @@ final class HotkeyManager {
         if flags.contains(key.deviceMask) { return true }
         if !flags.contains(key.genericMask) { return false }
         return !wasDown
+    }
+
+    /// Processes one physical key transition on the tap run loop (or inline
+    /// when no tap thread is running, such as in unit tests).
+    @discardableResult
+    func processTransition(
+        pressed: Bool,
+        at timestamp: TimeInterval,
+        receivedAt: UInt64? = nil,
+        afterDispatch: (() -> Void)? = nil
+    ) -> HandsFreeGesture.Output {
+        guard pressed != isDown else { return .none }
+        isDown = pressed
+        let output = gesture.transition(pressed: pressed, at: timestamp, enabled: tapHandsFreeEnabled)
+        dispatchOutput(output, receivedAt: receivedAt, afterDispatch: afterDispatch)
+        return output
+    }
+
+    private func dispatchOutput(
+        _ output: HandsFreeGesture.Output,
+        receivedAt: UInt64?,
+        afterDispatch: (() -> Void)? = nil
+    ) {
+        guard output != .none || afterDispatch != nil else { return }
+        let onPress = self.onPress
+        let onRelease = self.onRelease
+        let onLockChanged = self.onLockChanged
+        DispatchQueue.main.async {
+            self.callbackUptimeNs = receivedAt
+            defer { self.callbackUptimeNs = nil }
+            Self.deliver(output, onPress: onPress, onRelease: onRelease, onLockChanged: onLockChanged)
+            afterDispatch?()
+        }
+    }
+
+    private static func deliver(
+        _ output: HandsFreeGesture.Output,
+        onPress: (() -> Void)?,
+        onRelease: (() -> Void)?,
+        onLockChanged: ((Bool) -> Void)?
+    ) {
+        if output.press {
+            onPress?()
+        }
+        if let locked = output.lockChanged {
+            onLockChanged?(locked)
+        }
+        if output.release {
+            onRelease?()
+        }
     }
 
     /// Returns true when the event was LocalFlow's own health probe, so the
@@ -457,17 +668,13 @@ final class HotkeyManager {
         let wasDown = isDown
         let pressed = Self.pressedState(flags: event.flags, key: tapKey, wasDown: wasDown)
         guard pressed != wasDown else { return false }
-        isDown = pressed
 
-        let handler = pressed ? onPress : onRelease
         let flags = event.flags.rawValue
         let receivedAt = DispatchTime.now().uptimeNanoseconds
+        let timestamp = Double(receivedAt) / 1_000_000_000
         // NSLog can block. Keep all diagnostics out of the event-tap
         // callback, and run the latency-sensitive owner action first.
-        DispatchQueue.main.async {
-            self.callbackUptimeNs = receivedAt
-            defer { self.callbackUptimeNs = nil }
-            handler?()
+        _ = processTransition(pressed: pressed, at: timestamp, receivedAt: receivedAt) {
             DiagLog.log("hotkey flagsChanged keycode=%d flags=0x%llx isDown=%d",
                   keyCode, flags, wasDown ? 1 : 0)
         }

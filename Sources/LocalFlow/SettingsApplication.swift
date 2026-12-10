@@ -11,6 +11,7 @@ final class SettingsApplication {
 
     struct Values: Equatable {
         var hotkey: HotkeyManager.Key
+        var handsFreeDoubleTap: Bool
         var whisperModel: String
         var speechLanguage: TranscriptionLanguage
         var microphoneUID: String?
@@ -36,6 +37,7 @@ final class SettingsApplication {
 
     enum Change: Equatable {
         case hotkey(HotkeyManager.Key)
+        case handsFreeDoubleTap(Bool)
         case whisperModel(String)
         case speechLanguage(TranscriptionLanguage)
         case microphone(String?)
@@ -76,6 +78,7 @@ final class SettingsApplication {
         let applyTheme: (HudTheme) -> Void
         let applySoundCues: (Bool) -> Void
         let refreshDecoderVocabulary: (String) -> Void
+        let applyHandsFreeDoubleTap: (Bool) -> Void
         let applySpeechLanguage: (TranscriptionLanguage) -> Void
 
         init(
@@ -90,6 +93,7 @@ final class SettingsApplication {
             applyTheme: @escaping (HudTheme) -> Void = { _ in },
             applySoundCues: @escaping (Bool) -> Void = { _ in },
             refreshDecoderVocabulary: @escaping (String) -> Void = { _ in },
+            applyHandsFreeDoubleTap: @escaping (Bool) -> Void = { _ in },
             applySpeechLanguage: @escaping (TranscriptionLanguage) -> Void = { _ in }
         ) {
             self.applyHotkey = applyHotkey
@@ -103,6 +107,7 @@ final class SettingsApplication {
             self.applyTheme = applyTheme
             self.applySoundCues = applySoundCues
             self.refreshDecoderVocabulary = refreshDecoderVocabulary
+            self.applyHandsFreeDoubleTap = applyHandsFreeDoubleTap
             self.applySpeechLanguage = applySpeechLanguage
         }
     }
@@ -136,6 +141,7 @@ final class SettingsApplication {
 
         let loaded = Values(
             hotkey: Settings.loadRawValue(from: defaults, key: Settings.Key.hotkey, default: .rightOption),
+            handsFreeDoubleTap: Settings.loadBool(from: defaults, key: Settings.Key.handsFreeDoubleTap, default: true),
             whisperModel: defaults.string(forKey: Settings.Key.whisperModel)
                 .flatMap { supported.contains($0) ? $0 : nil } ?? defaultWhisperModel,
             speechLanguage: Settings.loadRawValue(from: defaults, key: Settings.Key.speechLanguage, default: .english),
@@ -164,6 +170,7 @@ final class SettingsApplication {
         // Repair missing or malformed values without treating startup as a
         // user change. Live effects run only through apply(_:).
         defaults.set(loaded.hotkey.rawValue, forKey: Settings.Key.hotkey)
+        defaults.set(loaded.handsFreeDoubleTap, forKey: Settings.Key.handsFreeDoubleTap)
         defaults.set(loaded.whisperModel, forKey: Settings.Key.whisperModel)
         defaults.set(loaded.speechLanguage.rawValue, forKey: Settings.Key.speechLanguage)
         persistOptionalString(loaded.microphoneUID, forKey: Settings.Key.inputDeviceUID)
@@ -194,6 +201,9 @@ final class SettingsApplication {
                 effects.applyHotkey($0)
                 effects.applyCommandHotkey(values.commandHotkey)
             }
+
+        case .handsFreeDoubleTap(let enabled):
+            update(\.handsFreeDoubleTap, to: enabled, key: Settings.Key.handsFreeDoubleTap, effect: effects.applyHandsFreeDoubleTap)
 
         case .whisperModel(let model):
             guard supportedWhisperModels.contains(model) else {

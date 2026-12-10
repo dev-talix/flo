@@ -50,6 +50,7 @@ final class SettingsModel: ObservableObject {
 
     @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
     @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
+    @Published var handsFreeDoubleTap = true { didSet { forward(oldValue != handsFreeDoubleTap, .handsFreeDoubleTap(handsFreeDoubleTap)) } }
     @Published var whisperModel: String = Settings.defaultWhisperModel { didSet { forward(oldValue != whisperModel, .whisperModel(whisperModel)) } }
     @Published var speechLanguage: TranscriptionLanguage = .english { didSet { forward(oldValue != speechLanguage, .speechLanguage(speechLanguage)) } }
     @Published var micUID: String? = nil { didSet { forward(oldValue != micUID, .microphone(micUID)) } }
@@ -289,6 +290,7 @@ final class SettingsModel: ObservableObject {
         isSynchronizingApplicationValues = true
         let v = settingsApplication.values
         hotkey = v.hotkey
+        handsFreeDoubleTap = v.handsFreeDoubleTap
         whisperModel = v.whisperModel
         speechLanguage = v.speechLanguage
         micUID = v.microphoneUID
@@ -623,12 +625,17 @@ struct SettingsView: View {
 
     private var generalPane: some View {
         Form {
-            Section("Keyboard shortcut") {
+            Section {
                 Picker("Hold to dictate", selection: $model.hotkey) {
                     ForEach(HotkeyManager.Key.allCases, id: \.self) { key in
                         Text(key.label).tag(key)
                     }
                 }
+                Toggle("Double-tap shortcut for hands-free dictation", isOn: $model.handsFreeDoubleTap)
+            } header: {
+                Text("Keyboard shortcut")
+            } footer: {
+                captionFooter("Double-tap the shortcut to keep recording without holding it. Tap again to finish, or press Escape to cancel.")
             }
 
             Section {
@@ -657,10 +664,14 @@ struct SettingsView: View {
             Section {
                 DisclosureGroup("Using Flo") {
                     HelpRow(symbol: "mic.fill", title: "Dictate anywhere") {
-                        Text("Hold **\(model.hotkey.label)**, speak, let go. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        if model.handsFreeDoubleTap {
+                            Text("Hold **\(model.hotkey.label)**, speak, let go — or double-tap it to dictate hands-free and tap again to finish. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        } else {
+                            Text("Hold **\(model.hotkey.label)**, speak, let go. The text is pasted where your cursor is. You can start the next dictation while the last one is still working.")
+                        }
                     }
                     HelpRow(symbol: "escape", title: "Changed your mind") {
-                        Text("Press **Escape** while holding the key, or while the dots show, and nothing gets pasted. It doesn't work in password fields.")
+                        Text("Press **Escape** while recording, or while the dots show, and nothing gets pasted. It doesn't work in password fields.")
                     }
                     HelpRow(symbol: "text.badge.plus", title: "Say the formatting") {
                         Text("\u{201C}new line\u{201D}, \u{201C}new paragraph\u{201D}, \u{201C}bullet point\u{201D}, \u{201C}numbered list\u{201D}, \u{201C}next item\u{201D}, and \u{201C}thumbs up emoji\u{201D} (and ~45 other emoji names) become real formatting.")
