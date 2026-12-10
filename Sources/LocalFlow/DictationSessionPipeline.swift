@@ -805,30 +805,83 @@ final class DictationSessionPipeline {
                 await DictationDiagnosticStore.Recording.$current.withValue(session.diagnostics) {
                     // One deadline covers all prose spans. A timeout restores
                     // the entire deterministic composition, never a partial edit.
+                    let hasSnippets = parts.contains { if case .verbatim = $0 { return true }; return false }
+                    struct CleanupSpan: Sendable {
+                        let partIndex: Int
+                        let body: String
+                    }
+                    var spans: [CleanupSpan] = []
+                    for (index, part) in parts.enumerated() {
+                        guard case .transcript(let text) = part else { continue }
+                        // Preserve spacing at snippet boundaries even when a
+                        // cleaner trims its input or rewrites all of the prose.
+                        let body = hasSnippets ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
+                        guard !body.isEmpty else { continue }
+                        spans.append(CleanupSpan(partIndex: index, body: body))
+                    }
+
+                    guard self.isCurrent(session), !Task.isCancelled else {
+                        return TranscriptCleanupResult(text: composed, succeeded: false)
+                    }
+
+                    let cleanedByPartIndex: [Int: TranscriptCleanupResult]
+                    if spans.count <= 1 {
+                        if let span = spans.first {
+                            let cleaned = await self.cleanup(.init(
+                                generation: session.generation, text: span.body, context: session.context
+                            ))
+                            cleanedByPartIndex = [span.partIndex: cleaned]
+                        } else {
+                            cleanedByPartIndex = [:]
+                        }
+                    } else {
+                        let generation = session.generation
+                        let context = session.context
+                        cleanedByPartIndex = await withTaskGroup(
+                            of: (Int, TranscriptCleanupResult).self,
+                            returning: [Int: TranscriptCleanupResult].self
+                        ) { group in
+                            for span in spans {
+                                group.addTask { @MainActor [weak self] in
+                                    guard let self, !Task.isCancelled else {
+                                        return (span.partIndex, TranscriptCleanupResult(text: span.body, succeeded: false))
+                                    }
+                                    let cleaned = await self.cleanup(.init(
+                                        generation: generation, text: span.body, context: context
+                                    ))
+                                    return (span.partIndex, cleaned)
+                                }
+                            }
+                            var results: [Int: TranscriptCleanupResult] = [:]
+                            results.reserveCapacity(spans.count)
+                            for await (index, cleaned) in group {
+                                results[index] = cleaned
+                            }
+                            return results
+                        }
+                    }
+
+                    guard self.isCurrent(session), !Task.isCancelled else {
+                        return TranscriptCleanupResult(text: composed, succeeded: false)
+                    }
+
                     var output = ""
                     var succeeded = true
-                    let hasSnippets = parts.contains { if case .verbatim = $0 { return true }; return false }
-                    for part in parts {
-                        guard self.isCurrent(session), !Task.isCancelled else {
-                            return TranscriptCleanupResult(text: composed, succeeded: false)
-                        }
+                    for (index, part) in parts.enumerated() {
                         switch part {
                         case .verbatim: output += part.text
                         case .transcript(let text):
-                            // Preserve spacing at snippet boundaries even when a
-                            // cleaner trims its input or rewrites all of the prose.
-                            let body = hasSnippets ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
-                            guard !body.isEmpty else { output += text; continue }
-                            let result = await self.cleanup(.init(
-                                generation: session.generation, text: body, context: session.context
-                            ))
-                            succeeded = succeeded && result.succeeded
+                            guard let cleaned = cleanedByPartIndex[index] else {
+                                output += text
+                                continue
+                            }
+                            succeeded = succeeded && cleaned.succeeded
                             if hasSnippets {
                                 let leading = text.prefix(while: { $0.isWhitespace })
                                 let trailing = text.reversed().prefix(while: { $0.isWhitespace }).reversed()
-                                output += leading + result.text.trimmingCharacters(in: .whitespacesAndNewlines) + String(trailing)
+                                output += leading + cleaned.text.trimmingCharacters(in: .whitespacesAndNewlines) + String(trailing)
                             } else {
-                                output += result.text
+                                output += cleaned.text
                             }
                         }
                     }

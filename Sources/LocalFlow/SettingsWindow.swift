@@ -193,7 +193,7 @@ final class SettingsModel: ObservableObject {
         // Feed the model pickers whatever is installed right now; models
         // pulled while the window was closed appear on the next open.
         Task { [weak self] in
-            let models = await LocalTextModelPolicy.shared.installedOllamaModels()
+            let models = await LocalTextModelPolicy.shared.installedOllamaModels(forceRefresh: true)
             self?.availableOllamaModels = models
         }
     }
