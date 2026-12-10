@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.14.0](https://github.com/dev-talix/flo/compare/v1.13.0...v1.14.0) (2026-12-10)
+
+### Features
+
+* Double-tap the dictation shortcut to lock hands-free recording, then tap again to stop and paste. Toggle this in Settings > General. ([#83](https://github.com/dev-talix/flo/pull/83))
+* Choose English, Auto-detect, or 26 supported dictation languages for Whisper in Settings > Dictation. ([#81](https://github.com/dev-talix/flo/pull/81))
+* Add per-app rules in Settings > Cleanup to override Fast/Polished mode, literal formatting, writing style, or custom cleanup instructions for specific apps. ([#84](https://github.com/dev-talix/flo/pull/84))
+* Opt in to local screen-context vocabulary biasing in Settings > Text so Whisper temporarily recognizes names and identifiers visible in the active window or text field without logging them. ([#88](https://github.com/dev-talix/flo/pull/88))
+* Search saved dictations directly in Settings > History and re-polish the last dictation on demand from the menu bar or Settings. ([#86](https://github.com/dev-talix/flo/pull/86))
+* Transcribe local audio files from the menu bar ("Transcribe Audio File…") or by dropping files onto Flo, then copy or export the result as Markdown. ([#85](https://github.com/dev-talix/flo/pull/85))
+* Added a compact three-step Setup Guide for new installs covering Microphone access, Accessibility permission, and speech model selection. ([#87](https://github.com/dev-talix/flo/pull/87))
+
+### Performance
+
+* Insert text directly through Accessibility in supported native text fields without touching the clipboard, and cap clipboard snapshots at 25 MiB when falling back to paste. ([#82](https://github.com/dev-talix/flo/pull/82))
+* Cut idle CPU usage by skipping audio resampling while the warm microphone is idle and sharing one display clock across visible Settings theme previews. ([#77](https://github.com/dev-talix/flo/pull/77), [#80](https://github.com/dev-talix/flo/pull/80))
+* Speed up Parakeet dictations by skipping unused recording chunks when live transcript is off and keeping HUD-only previews off the authoritative path. ([#78](https://github.com/dev-talix/flo/pull/78))
+* Speed up launch and cleanup by completing hotkey probes immediately, recovering launch logs asynchronously, caching Ollama model lists, retaining a single-use prewarmed Apple Intelligence session, cleaning multi-snippet prose in parallel, and overlapping Command Mode microphone startup. ([#76](https://github.com/dev-talix/flo/pull/76), [#79](https://github.com/dev-talix/flo/pull/79))
+
 ## [1.13.0](https://github.com/dev-talix/flo/compare/v1.12.1...v1.13.0) (2026-11-10)
 
 ### Features
