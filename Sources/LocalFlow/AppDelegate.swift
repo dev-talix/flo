@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuItem: NSMenuItem!
     private var recentMenuItem: NSMenuItem!
     private var retryMenuItem: NSMenuItem!
+    private var repolishMenuItem: NSMenuItem!
     // Quick-action submenus — the three most-changed settings, mirrored out
     // of the settings window so they're one click away.
     private var hotkeyMenuItem: NSMenuItem!
@@ -170,6 +171,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Speech requests still owned by a pending command, including gate waiters.
     private var commandSpeechLifetimes: [Int: TranscriptionLifetime] = [:]
     private var retryingDictations = false
+    private var isRepolishing = false
+    private var repolishStatusNotice: String?
+    private var repolishStatusWorkItem: DispatchWorkItem?
     private var commandHudGenerations: [Int: Int] = [:]
 
     private let updates = UpdateController()
@@ -222,7 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { completion(); ready(); return }
             self.injectCompletedText(text, target: target, ready: ready, completion: completion)
         },
-        recordTranscript: { [weak self] text in self?.rememberTranscript(text) },
+        recordStyledTranscript: { [weak self] text, profile in
+            self?.rememberTranscript(text, styleProfile: profile)
+        },
         onOutcome: { [weak self] outcome, release in
             self?.handleDictationOutcome(outcome, release: release)
         },
@@ -413,7 +419,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         )
-        settingsModel = SettingsModel(settingsApplication: application)
+        settingsModel = SettingsModel(
+            settingsApplication: application,
+            onRepolish: { [weak self] dictation in
+                guard let self else {
+                    return .unavailable(
+                        original: dictation.text,
+                        issue: UserFacingIssue(
+                            summary: RepolishLastDictation.unavailableSummary,
+                            details: RepolishLastDictation.unavailableDetails
+                        )
+                    )
+                }
+                return await self.repolish(dictation: dictation, presentErrorAlert: false)
+            }
+        )
         settingsController = SettingsPanelController(model: settingsModel)
     }
 
@@ -1154,11 +1174,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   hudGeneration: hudGeneration)
     }
 
-    private func rememberTranscript(_ text: String) {
-        recentTranscripts.insert(RecentDictation(text: text), at: 0)
+    private func rememberTranscript(_ text: String, styleProfile: AppStyleProfile = .general) {
+        recentTranscripts.insert(RecentDictation(text: text, styleProfile: styleProfile), at: 0)
         if recentTranscripts.count > 5 { recentTranscripts.removeLast() }
-        settingsModel?.recentDictations = recentTranscripts
+        // Record to the serial history queue before publishing recentDictations
+        // so Settings > History search sees the new entry immediately.
         DictationHistory.record(text)
+        settingsModel?.recentDictations = recentTranscripts
     }
 
     private func handleDictationOutcome(_ outcome: DictationSessionOutcome, release: DictationDelivery.Release) {
@@ -1325,6 +1347,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             action: #selector(fixLastDictation),
             toolTip: "Copy your corrected text, then pick this to teach Flo the fix"
         )
+        repolishMenuItem = addMenuItem(
+            to: menu,
+            title: "Re-polish Last Dictation",
+            action: #selector(repolishLastDictation),
+            toolTip: "Clean up the last dictation locally and copy the polished text to the clipboard"
+        )
+        repolishMenuItem.isEnabled = false
         addMenuItem(
             to: menu,
             title: "Dictation History",
@@ -1439,10 +1468,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusText = status.title
             statusMenuItem?.toolTip = status.details
         case .idle:
-            var text = "Ready"
-            if let ms = lastLatencyMs { text += " · \(ms)ms" }
-            statusText = text
-            statusMenuItem?.toolTip = "Hold \(hotkey.key.label) to dictate"
+            if isRepolishing {
+                pose = .thinking
+                statusText = "Polishing last dictation…"
+                statusMenuItem?.toolTip = "Cleaning up the dictation locally"
+            } else if let repolishStatusNotice {
+                symbol = "checkmark.circle"
+                statusText = repolishStatusNotice
+                statusMenuItem?.toolTip = "Paste with ⌘V to use the polished text"
+            } else {
+                var text = "Ready"
+                if let ms = lastLatencyMs { text += " · \(ms)ms" }
+                statusText = text
+                statusMenuItem?.toolTip = "Hold \(hotkey.key.label) to dictate"
+            }
         case .recording:
             pose = .talking
             statusText = "Recording…"
@@ -1587,6 +1626,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PrivateStorage.presentAlert(title: title, message: message)
     }
 
+    @objc private func repolishLastDictation() {
+        guard !isRepolishing, let last = recentTranscripts.first else { return }
+        Task {
+            _ = await repolish(dictation: last, presentErrorAlert: true)
+        }
+    }
+
+    private func repolish(
+        dictation: RecentDictation,
+        presentErrorAlert: Bool
+    ) async -> RepolishLastDictation.Outcome {
+        guard !isRepolishing else {
+            return .unavailable(
+                original: dictation.text,
+                issue: UserFacingIssue(
+                    summary: "Polish already in progress",
+                    details: "Wait for the current polish request to finish."
+                )
+            )
+        }
+        isRepolishing = true
+        settingsModel?.beginRepolishing(dictation.id)
+        repolishStatusWorkItem?.cancel()
+        repolishStatusNotice = nil
+        refreshStatusUI()
+
+        let outcome = await RepolishLastDictation.polish(
+            dictation.text,
+            model: Settings.ollamaModel,
+            profile: dictation.styleProfile,
+            policy: textModelPolicy
+        )
+        mirrorOllamaReachability()
+        isRepolishing = false
+        settingsModel?.endRepolishing()
+
+        switch outcome {
+        case .polished(let polished):
+            SettingsModel.writeToGeneralPasteboard(polished)
+            if polished != dictation.text {
+                rememberTranscript(polished, styleProfile: dictation.styleProfile)
+            }
+            lastError = nil
+            playCue("Bottle")
+            let settingsMessage = polished == dictation.text
+                ? "Already clean — copied to clipboard."
+                : "Polished text copied to clipboard."
+            settingsModel?.setRepolishStatus(settingsMessage)
+            showTransientRepolishStatus("Polished — copied to clipboard")
+            DiagLog.log("re-polished dictation (%d -> %d chars)", dictation.text.count, polished.count)
+        case .unavailable(_, let issue):
+            playCue("Basso")
+            lastError = issue
+            if !isRecording {
+                state = .failed(issue)
+                scheduleFailureRecovery()
+            } else {
+                refreshStatusUI()
+            }
+            if presentErrorAlert {
+                presentFixAlert(title: issue.summary, message: issue.details)
+            }
+            DiagLog.log("re-polish failed: %@", issue.summary)
+        }
+        return outcome
+    }
+
+    private func showTransientRepolishStatus(_ message: String) {
+        repolishStatusWorkItem?.cancel()
+        repolishStatusNotice = message
+        refreshStatusUI()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.repolishStatusNotice == message else { return }
+            self.repolishStatusNotice = nil
+            self.refreshStatusUI()
+        }
+        repolishStatusWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
     /// Opens today's log when there is one, otherwise the folder (created
     /// on demand so the menu item is never a dead end).
     @objc private func openDictationHistory() {
@@ -1635,6 +1754,8 @@ extension AppDelegate: NSMenuDelegate {
         retryMenuItem.title = dictationDelivery.retryCount > 1
             ? "Retry \(dictationDelivery.retryCount) Dictations"
             : "Retry Dictation"
+        repolishMenuItem.isEnabled = !recentTranscripts.isEmpty && !isRepolishing
+        repolishMenuItem.title = isRepolishing ? "Polishing Last Dictation…" : "Re-polish Last Dictation"
         refreshStatusUI()
     }
 
