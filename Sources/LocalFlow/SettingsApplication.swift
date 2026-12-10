@@ -12,6 +12,7 @@ final class SettingsApplication {
     struct Values: Equatable {
         var hotkey: HotkeyManager.Key
         var whisperModel: String
+        var speechLanguage: TranscriptionLanguage
         var microphoneUID: String?
         var automaticUpdates: Bool
         var startAtLogin: Bool
@@ -36,6 +37,7 @@ final class SettingsApplication {
     enum Change: Equatable {
         case hotkey(HotkeyManager.Key)
         case whisperModel(String)
+        case speechLanguage(TranscriptionLanguage)
         case microphone(String?)
         case automaticUpdates(Bool)
         case startAtLogin(Bool)
@@ -74,6 +76,7 @@ final class SettingsApplication {
         let applyTheme: (HudTheme) -> Void
         let applySoundCues: (Bool) -> Void
         let refreshDecoderVocabulary: (String) -> Void
+        let applySpeechLanguage: (TranscriptionLanguage) -> Void
 
         init(
             applyHotkey: @escaping (HotkeyManager.Key) -> Void,
@@ -86,7 +89,8 @@ final class SettingsApplication {
             applyCommandModeEnabled: @escaping (Bool) -> Void = { _ in },
             applyTheme: @escaping (HudTheme) -> Void = { _ in },
             applySoundCues: @escaping (Bool) -> Void = { _ in },
-            refreshDecoderVocabulary: @escaping (String) -> Void = { _ in }
+            refreshDecoderVocabulary: @escaping (String) -> Void = { _ in },
+            applySpeechLanguage: @escaping (TranscriptionLanguage) -> Void = { _ in }
         ) {
             self.applyHotkey = applyHotkey
             self.reloadWhisperModel = reloadWhisperModel
@@ -99,6 +103,7 @@ final class SettingsApplication {
             self.applyTheme = applyTheme
             self.applySoundCues = applySoundCues
             self.refreshDecoderVocabulary = refreshDecoderVocabulary
+            self.applySpeechLanguage = applySpeechLanguage
         }
     }
 
@@ -133,6 +138,7 @@ final class SettingsApplication {
             hotkey: Settings.loadRawValue(from: defaults, key: Settings.Key.hotkey, default: .rightOption),
             whisperModel: defaults.string(forKey: Settings.Key.whisperModel)
                 .flatMap { supported.contains($0) ? $0 : nil } ?? defaultWhisperModel,
+            speechLanguage: Settings.loadRawValue(from: defaults, key: Settings.Key.speechLanguage, default: .english),
             microphoneUID: Self.normalizedMicrophone(defaults.string(forKey: Settings.Key.inputDeviceUID)),
             automaticUpdates: Settings.loadBool(from: defaults, key: Settings.Key.automaticUpdates, default: true),
             startAtLogin: loginItem.isEnabled(),
@@ -159,6 +165,7 @@ final class SettingsApplication {
         // user change. Live effects run only through apply(_:).
         defaults.set(loaded.hotkey.rawValue, forKey: Settings.Key.hotkey)
         defaults.set(loaded.whisperModel, forKey: Settings.Key.whisperModel)
+        defaults.set(loaded.speechLanguage.rawValue, forKey: Settings.Key.speechLanguage)
         persistOptionalString(loaded.microphoneUID, forKey: Settings.Key.inputDeviceUID)
         defaults.set(loaded.automaticUpdates, forKey: Settings.Key.automaticUpdates)
         defaults.set(loaded.commandHotkey.rawValue, forKey: Settings.Key.commandHotkey)
@@ -193,6 +200,9 @@ final class SettingsApplication {
                 return .failure(.unsupportedWhisperModel)
             }
             update(\.whisperModel, to: model, key: Settings.Key.whisperModel, effect: effects.reloadWhisperModel)
+
+        case .speechLanguage(let language):
+            update(\.speechLanguage, to: language, key: Settings.Key.speechLanguage, encode: \.rawValue, effect: effects.applySpeechLanguage)
 
         case .microphone(let uid):
             let normalized = Self.normalizedMicrophone(uid)

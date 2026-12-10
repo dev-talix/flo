@@ -184,6 +184,212 @@ final class LocalTextModelPolicyFailureAndPrewarmTests: XCTestCase {
         XCTAssertEqual(ollama.prewarmModels, ["s1-mini"])
         XCTAssertEqual(apple.prewarmCallCount, 1)
     }
+
+    func testInstalledModelsAreCachedWithinTTLAcrossCleanupAndCommand() async throws {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["s1-mini", "gemma3:4b"]),
+            .success(["qwen3:4b"]),
+        ]
+        ollama.cleanupResults = [
+            .success(.init(text: "First cleaned.", finishReason: .complete)),
+            .success(.init(text: "Second cleaned.", finishReason: .complete)),
+        ]
+        ollama.commandResults = [
+            .success(.init(text: "Edited.", finishReason: .complete)),
+        ]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        _ = try await policy.cleanup("first", model: "s1-mini", profile: .general)
+        clock.now = Date(timeIntervalSinceReferenceDate: 30)
+        _ = try await policy.cleanup("second", model: "s1-mini", profile: .general)
+        clock.now = Date(timeIntervalSinceReferenceDate: 59)
+        let commandOutput = try await policy.command(
+            system: "Edit", prompt: "Text", model: "gemma3:4b", reasoning: .off, fallback: "Text"
+        )
+        let models = await policy.installedOllamaModels()
+
+        XCTAssertEqual(commandOutput, "Edited.")
+        XCTAssertEqual(models, ["s1-mini", "gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 1)
+    }
+
+    func testInstalledModelsCacheExpiresAfterTTL() async throws {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["gemma3:4b"]),
+            .success(["s1-mini", "gemma3:4b"]),
+        ]
+        ollama.cleanupResults = [
+            .success(.init(text: "First.", finishReason: .complete)),
+            .success(.init(text: "Second.", finishReason: .complete)),
+        ]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        _ = try await policy.cleanup("first", model: "s1-mini", profile: .general)
+        XCTAssertEqual(ollama.cleanupModels, ["gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 1)
+
+        clock.now = Date(timeIntervalSinceReferenceDate: 60)
+        _ = try await policy.cleanup("second", model: "s1-mini", profile: .general)
+        XCTAssertEqual(ollama.cleanupModels, ["gemma3:4b", "s1-mini"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+    }
+
+    func testInstalledModelsCacheInvalidatesOnHTTPErrorWithinTTL() async throws {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["s1-mini", "gemma3:4b"]),
+            .success(["gemma3:4b"]),
+        ]
+        ollama.cleanupResults = [
+            .failure(OllamaClientError.httpStatus(404)),
+            .success(.init(text: "Recovered.", finishReason: .complete)),
+        ]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        let failed = try await policy.cleanup("first", model: "s1-mini", profile: .general)
+        XCTAssertFalse(failed.succeeded)
+        XCTAssertEqual(ollama.cleanupModels, ["s1-mini"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 1)
+
+        clock.now = Date(timeIntervalSinceReferenceDate: 5)
+        let recovered = try await policy.cleanup("second", model: "s1-mini", profile: .general)
+        XCTAssertTrue(recovered.succeeded)
+        XCTAssertEqual(ollama.cleanupModels, ["s1-mini", "gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+    }
+
+    func testInstalledModelsCacheInvalidatesWhenReachabilityDropsToUnreachable() async {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["s1-mini"]),
+            .success(["s1-mini", "gemma3:4b"]),
+        ]
+        ollama.probeResults = [.failure(URLError(.cannotConnectToHost))]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        let initial = await policy.installedOllamaModels()
+        XCTAssertEqual(initial, ["s1-mini"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 1)
+
+        let reachable = await policy.probeOllama()
+        XCTAssertFalse(reachable)
+        XCTAssertEqual(policy.ollamaReachability, .unreachable)
+
+        clock.now = Date(timeIntervalSinceReferenceDate: 5)
+        let refreshed = await policy.installedOllamaModels()
+        XCTAssertEqual(refreshed, ["s1-mini", "gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+    }
+
+    func testInstalledModelsForceRefreshBypassesAndUpdatesCache() async {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["s1-mini"]),
+            .success(["s1-mini", "gemma3:4b"]),
+        ]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        let first = await policy.installedOllamaModels()
+        XCTAssertEqual(first, ["s1-mini"])
+
+        clock.now = Date(timeIntervalSinceReferenceDate: 10)
+        let forced = await policy.installedOllamaModels(forceRefresh: true)
+        XCTAssertEqual(forced, ["s1-mini", "gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+
+        clock.now = Date(timeIntervalSinceReferenceDate: 65)
+        let cachedAfterRefresh = await policy.installedOllamaModels()
+        XCTAssertEqual(cachedAfterRefresh, ["s1-mini", "gemma3:4b"])
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+    }
+
+    func testCommandRefreshesWhenCachedModelListHasNoUsableCommandModel() async throws {
+        let clock = PolicyTestClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let apple = PolicyAppleBackendSpy(isAvailable: false)
+        let ollama = PolicyOllamaBackendSpy()
+        ollama.installedModelsResults = [
+            .success(["s1-mini"]),
+            .success(["s1-mini", "gemma3:4b"]),
+        ]
+        ollama.cleanupResults = [.success(.init(text: "Cleaned.", finishReason: .complete))]
+        ollama.commandResults = [.success(.init(text: "Edited.", finishReason: .complete))]
+        let policy = LocalTextModelPolicy(
+            apple: apple,
+            ollama: ollama,
+            now: { clock.now },
+            modelListCacheTTL: 60
+        )
+
+        _ = try await policy.cleanup("raw", model: "s1-mini", profile: .general)
+        clock.now = Date(timeIntervalSinceReferenceDate: 10)
+        let output = try await policy.command(
+            system: "Edit", prompt: "Text", model: "gemma3:4b", reasoning: .off, fallback: "Text"
+        )
+
+        XCTAssertEqual(output, "Edited.")
+        XCTAssertEqual(ollama.installedModelsCallCount, 2)
+    }
+
+    func testSingleUseSessionCacheConsumesMatchingSessionOnceAndNeverReusesIt() {
+        final class FakeSession {}
+
+        var cache = SingleUseSessionCache<FakeSession>()
+        let prewarmed = FakeSession()
+        cache.store(instructions: "general", session: prewarmed)
+        XCTAssertTrue(cache.hasMatch(for: "general"))
+        XCTAssertFalse(cache.hasMatch(for: "email"))
+
+        // Mismatched instructions create a fresh session without discarding the cached one.
+        let emailSession = cache.take(instructions: "email", make: { FakeSession() })
+        XCTAssertFalse(emailSession === prewarmed)
+        XCTAssertTrue(cache.hasMatch(for: "general"))
+
+        // Matching instructions consume and clear the cached session.
+        let taken = cache.take(instructions: "general", make: { FakeSession() })
+        XCTAssertTrue(taken === prewarmed)
+        XCTAssertFalse(cache.hasMatch(for: "general"))
+
+        // A second matching call never reuses the consumed session.
+        let next = cache.take(instructions: "general", make: { FakeSession() })
+        XCTAssertFalse(next === prewarmed)
+    }
 }
 
 @MainActor
@@ -213,16 +419,23 @@ private final class PolicyAppleBackendSpy: AppleTextModelBackend {
 
 @MainActor
 private final class PolicyOllamaBackendSpy: OllamaTextModelBackend {
+    var cleanupResults: [Result<TextModelGeneration, Error>] = []
     var commandResults: [Result<TextModelGeneration, Error>] = []
+    var installedModelsResults: [Result<[String], Error>] = []
+    var probeResults: [Result<Void, Error>] = []
+    private(set) var cleanupModels: [String] = []
     private(set) var commandCallCount = 0
     private(set) var prewarmModels: [String] = []
+    private(set) var installedModelsCallCount = 0
 
     func cleanup(
         _ text: String,
         model: String,
         profile: AppStyleProfile
     ) async throws -> TextModelGeneration {
-        throw TestTransportError.unused
+        cleanupModels.append(model)
+        guard !cleanupResults.isEmpty else { throw TestTransportError.unused }
+        return try cleanupResults.removeFirst().get()
     }
 
     func command(
@@ -239,8 +452,15 @@ private final class PolicyOllamaBackendSpy: OllamaTextModelBackend {
         prewarmModels.append(model)
     }
 
+    func probe() async throws {
+        guard !probeResults.isEmpty else { return }
+        try probeResults.removeFirst().get()
+    }
+
     func installedModels() async throws -> [String] {
-        ["gemma3:4b"]
+        installedModelsCallCount += 1
+        guard !installedModelsResults.isEmpty else { return ["gemma3:4b"] }
+        return try installedModelsResults.removeFirst().get()
     }
 }
 

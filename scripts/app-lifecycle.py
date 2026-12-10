@@ -77,7 +77,8 @@ def require_idle(app, logs_directory):
     for events in traces.values():
         names = {event["name"] for event in events}
         resolved = bool(names & {
-            "cancellationRequested", "injectionSkipped", "clipboardWindowResolved", "typingDispatched",
+            "cancellationRequested", "injectionSkipped", "clipboardWindowResolved",
+            "typingDispatched", "accessibilityDispatched",
         })
         resolved |= any(event["name"] == "resultReady" and event.get("status") in (
             "empty", "failed", "insufficientVoice", "cancelled",

@@ -973,6 +973,119 @@ final class DictationSessionPipelineTests: XCTestCase {
         pipeline.cancel(generation: 98)
     }
 
+    func testParakeetWithLiveTranscriptDisabledSkipsRecordingWorkAndDecodesFullOnRelease() async {
+        let transcriber = ControlledTranscriber()
+        let outcomes = OutcomeRecorder()
+        let events = TraceEvents()
+        let trace = DictationTrace(sink: { events.append($0) })
+        var partials: [PartialTranscript] = []
+        let pipeline = makePipeline(transcriber: transcriber, cleaner: RecordingCleaner(mode: .unchanged),
+                                    outcomes: outcomes) { partials.append(PartialTranscript(generation: $0, text: $1)) }
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+        let context = DictationSessionContext(
+            cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
+            incrementalCadence: .forModel(TranscriptionModel.parakeetV3ID, liveTranscript: false)
+        )
+
+        pipeline.begin(generation: 104, context: context, trace: trace)
+        XCTAssertFalse(pipeline.canAcceptIncrementalChunk(generation: 104))
+        XCTAssertNil(pipeline.incrementalSnapshotRange(generation: 104))
+        pipeline.processIncrementalSnapshot(generation: 104, samples: speech + speech)
+        pipeline.processIncrementalSnapshot(generation: 104, samples: snapshot)
+        pipeline.processIncrementalChunk(generation: 104, samples: speech, pauseSecondsAfterChunk: 0.4,
+                                         sourceEndIndex: speech.count)
+        await settleAsyncWork()
+        expectEqual(await transcriber.allCalls(generation: 104).count, 0)
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertFalse(events.events.contains { $0.name == .incrementalAttempt || $0.name == .chunkSubmitted })
+
+        pipeline.release(generation: 104, fullSamples: snapshot)
+        expectTrue(await waitForCall(.fullUtterance, generation: 104, in: transcriber))
+        let requests = await transcriber.allCalls(generation: 104)
+        XCTAssertEqual(requests.map(\.segment), [.fullUtterance])
+        XCTAssertNil(requests.first?.purpose.preview)
+        XCTAssertTrue(ParakeetEngine.shouldBoostVocabulary(for: requests[0].purpose))
+        expectTrue(await transcriber.succeed("Full utterance only.", segment: .fullUtterance, generation: 104))
+        expectTrue(await waitForOutcomes(1, in: outcomes))
+        XCTAssertEqual(outcomes.values, [.finalTranscript(generation: 104, text: "Full utterance only.")])
+        XCTAssertTrue(partials.isEmpty)
+    }
+
+    func testParakeetWithLiveTranscriptEnabledUsesNonAuthoritativeHudChunksAndAuthoritativeRelease() async {
+        let transcriber = ControlledTranscriber()
+        let outcomes = OutcomeRecorder()
+        var partials: [PartialTranscript] = []
+        let pipeline = makePipeline(transcriber: transcriber, cleaner: RecordingCleaner(mode: .unchanged),
+                                    outcomes: outcomes) { partials.append(PartialTranscript(generation: $0, text: $1)) }
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+        let context = DictationSessionContext(
+            cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
+            incrementalCadence: .forModel(TranscriptionModel.parakeetV3ID, liveTranscript: true)
+        )
+
+        pipeline.begin(generation: 105, context: context)
+        pipeline.processIncrementalSnapshot(generation: 105, samples: Array(snapshot.prefix(rate * 2)))
+        expectTrue(await waitForCall(.preview, generation: 105, in: transcriber))
+        expectTrue(await transcriber.succeed("draft preview", segment: .preview, generation: 105))
+        await settleAsyncWork()
+
+        pipeline.processIncrementalSnapshot(generation: 105, samples: snapshot)
+        expectTrue(await waitForCall(.incrementalChunk(index: 0), generation: 105, in: transcriber))
+        expectTrue(await transcriber.succeed("draft chunk.", segment: .incrementalChunk(index: 0), generation: 105))
+        await settleAsyncWork()
+
+        let full = snapshot + speech
+        pipeline.release(generation: 105, fullSamples: full)
+        expectTrue(await waitForCall(.fullUtterance, generation: 105, in: transcriber))
+        expectTrue(await transcriber.succeed("Final boosted text.", segment: .fullUtterance, generation: 105))
+        expectTrue(await waitForOutcomes(1, in: outcomes))
+
+        let requests = await transcriber.allCalls(generation: 105)
+        XCTAssertEqual(requests.map(\.segment), [.preview, .incrementalChunk(index: 0), .fullUtterance])
+        XCTAssertFalse(ParakeetEngine.shouldBoostVocabulary(for: requests[0].purpose))
+        XCTAssertFalse(ParakeetEngine.shouldBoostVocabulary(for: requests[1].purpose))
+        XCTAssertTrue(ParakeetEngine.shouldBoostVocabulary(for: requests[2].purpose))
+        XCTAssertEqual(partials.map(\.text), ["draft preview", "draft chunk."])
+        XCTAssertEqual(outcomes.values, [.finalTranscript(generation: 105, text: "Final boosted text.")])
+    }
+
+    func testParakeetHudChunkFailureRestoresBoundariesAndStillDecodesFullOnRelease() async {
+        let transcriber = ControlledTranscriber()
+        let outcomes = OutcomeRecorder()
+        var partials: [PartialTranscript] = []
+        let pipeline = makePipeline(transcriber: transcriber, cleaner: RecordingCleaner(mode: .unchanged),
+                                    outcomes: outcomes) { partials.append(PartialTranscript(generation: $0, text: $1)) }
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+
+        pipeline.begin(generation: 106, context: parakeetContext())
+        pipeline.processIncrementalSnapshot(generation: 106, samples: snapshot)
+        expectTrue(await waitForCall(.incrementalChunk(index: 0), generation: 106, in: transcriber))
+        expectTrue(await transcriber.fail(CancellationError(), segment: .incrementalChunk(index: 0), generation: 106))
+        await settleAsyncWork()
+
+        XCTAssertEqual(pipeline.incrementalSampleEnd(generation: 106), 0)
+        XCTAssertTrue(pipeline.canAcceptIncrementalChunk(generation: 106))
+
+        pipeline.release(generation: 106, fullSamples: snapshot)
+        expectTrue(await waitForCall(.fullUtterance, generation: 106, in: transcriber))
+        // Release still keeps its normal single recovery retry on empty text.
+        expectTrue(await transcriber.succeed("", segment: .fullUtterance, generation: 106))
+        expectTrue(await waitForCall(.fullUtterance, generation: 106, in: transcriber, minimumCount: 2))
+        expectTrue(await transcriber.succeed("Recovered full text.", segment: .fullUtterance, generation: 106))
+        expectTrue(await waitForOutcomes(1, in: outcomes))
+        XCTAssertEqual(outcomes.values, [.finalTranscript(generation: 106, text: "Recovered full text.")])
+        XCTAssertTrue(partials.isEmpty)
+    }
+
     private func parakeetContext() -> DictationSessionContext {
         DictationSessionContext(
             cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
@@ -1083,6 +1196,10 @@ private actor ControlledTranscriber {
         return try await withCheckedThrowingContinuation { continuation in
             pending.append(PendingCall(request: request, continuation: continuation))
         }
+    }
+
+    func allCalls(generation: Int) -> [DictationTranscriptionRequest] {
+        calls.filter { $0.generation == generation }
     }
 
     func hasCall(_ segment: DictationTranscriptionSegment, generation: Int) -> Bool {
