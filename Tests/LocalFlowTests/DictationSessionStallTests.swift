@@ -213,6 +213,63 @@ final class DictationSessionStallTests: XCTestCase {
         XCTAssertEqual(outcomes.count, 2)
     }
 
+    func testStalledParakeetHudChunkReleasesDictationAndAllowsModelRecoveryAfterDeadline() async throws {
+        let blocked = NoncooperativeInference()
+        let old = FakeEngine()
+        old.inference = { await blocked.run() }
+        let replacement = FakeEngine()
+        replacement.inference = { syntheticResult("recovered parakeet words") }
+        var loads = 0
+        let transcriber = Transcriber(modelLoader: { _, _ in
+            loads += 1
+            return loads == 1 ? old : replacement
+        })
+        try await transcriber.load(model: TranscriptionModel.parakeetV3ID)
+        var outcomes: [DictationSessionOutcome] = []
+        var partials: [String] = []
+        let pipeline = DictationSessionPipeline(
+            transcribe: { try await transcriber.transcribe($0) },
+            cleanup: { .init(text: $0.text, succeeded: true) },
+            onOutcome: { outcomes.append($0) },
+            onPartialTranscript: { _, text in partials.append(text) },
+            stalledGenerationTimeout: 0.04
+        )
+        let parakeet = DictationSessionContext(
+            cleanupEnabled: false, styleProfile: .general, corrections: [], snippets: [],
+            incrementalCadence: .parakeet
+        )
+        let rate = Int(AudioRecorder.sampleRate)
+        let snapshot = [Float](repeating: 0.2, count: rate * 5 / 2)
+            + [Float](repeating: 0, count: rate)
+            + [Float](repeating: 0.2, count: rate * 3 / 2)
+        pipeline.begin(generation: 104, context: parakeet)
+        pipeline.processIncrementalSnapshot(generation: 104, samples: snapshot)
+        for _ in 0..<1_000 {
+            if await blocked.calls == 1 { break }
+            await Task.yield()
+        }
+        let chunkCalls = await blocked.calls
+        XCTAssertEqual(chunkCalls, 1)
+        pipeline.release(generation: 104, fullSamples: snapshot)
+        for _ in 0..<200 {
+            if !outcomes.isEmpty, !(await transcriber.isLoaded) { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(outcomes, [.failed(generation: 104, message: "Transcription timed out after recording ended.")])
+        let loadedAfterTimeout = await transcriber.isLoaded
+        XCTAssertFalse(loadedAfterTimeout, "The stalled Parakeet HUD chunk must quarantine its engine")
+        try await transcriber.load(model: TranscriptionModel.parakeetV3ID)
+        XCTAssertEqual(loads, 2)
+        pipeline.begin(generation: 105, context: parakeet)
+        pipeline.release(generation: 105, fullSamples: speech)
+        for _ in 0..<200 where outcomes.count < 2 { try? await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(outcomes.last, .finalTranscript(generation: 105, text: "recovered parakeet words"))
+        await blocked.finish()
+        await settleAsyncWork()
+        XCTAssertTrue(partials.isEmpty)
+        XCTAssertEqual(outcomes.count, 2)
+    }
+
     func testRecordingHasNoDeadlineUntilRelease() async {
         let inference = StallCaseTranscriber(hungGeneration: 101, completedText: "")
         var outcomes: [DictationSessionOutcome] = []

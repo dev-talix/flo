@@ -95,8 +95,9 @@ final class ParakeetEngine: SpeechEngine {
             Token(text: $0.token, start: $0.startTime, end: $0.endTime)
         }
         var segments = Self.segments(text: result.text, tokens: tokens, duration: Float(result.duration))
-        // Previews rerun every second and only feed the HUD.
-        if purpose.preview == nil, let timings = result.tokenTimings,
+        // Previews and HUD-only chunks never reach the final transcript;
+        // reserve CTC vocabulary rescoring for authoritative decoding.
+        if Self.shouldBoostVocabulary(for: purpose), let timings = result.tokenTimings,
            let boosted = await booster.rescore(text: result.text, tokenTimings: timings, audioSamples: input) {
             segments = Self.replacingText(of: segments, with: boosted)
         }
@@ -109,6 +110,12 @@ final class ParakeetEngine: SpeechEngine {
     }
 
     // MARK: - Pure helpers (no FluidAudio types, unit-tested)
+
+    /// Only authoritative transcriptions run CTC vocabulary rescoring;
+    /// previews and HUD-only chunks skip it.
+    static func shouldBoostVocabulary(for purpose: TranscriptionPurpose) -> Bool {
+        purpose.preview == nil
+    }
 
     struct Token: Equatable {
         let text: String
