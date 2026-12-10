@@ -159,8 +159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkeyMenuItem: NSMenuItem!
     private var modelMenuItem: NSMenuItem!
     private var micMenuItem: NSMenuItem!
+    private var transcribeAudioMenuItem: NSMenuItem!
     private var settingsModel: SettingsModel!
     private var settingsController: SettingsPanelController!
+    private var audioFileTranscriptionController: AudioFileTranscriptionController!
+    private var audioFilePanelController: AudioFileTranscriptionPanelController!
 
     // Safety nets: a paste can fail (secure input quirks, slow app) and a
     // transcription can error — neither should ever lose the user's words.
@@ -320,16 +323,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshStatusUI()
         }
         if reply == .terminateNow {
+            audioFileTranscriptionController?.cancel()
             DictationDiagnosticStore.shared.flush()
             PersonalVoiceStore.shared.flush()
         }
         return reply
     }
 
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        guard modelLoaded,
+              let url = AudioFileTranscriber.firstSupportedAudioURL(in: urls) else {
+            return
+        }
+        audioFilePanelController?.showAndTranscribe(url: url)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Attempt timing recovery first. Retained-audio expiry starts even if recovery fails.
         DiagLog.startSession { DictationDiagnosticStore.shared.startMaintenance() }
         buildSettings()
+        buildAudioFileTranscription()
         buildStatusItem()
         requestPermissions()
         loadModel()
@@ -415,6 +428,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsModel = SettingsModel(settingsApplication: application)
         settingsController = SettingsPanelController(model: settingsModel)
+    }
+
+    private func buildAudioFileTranscription() {
+        let controller = AudioFileTranscriptionController(
+            transcribeFile: { [weak self] path in
+                guard let self else { throw CancellationError() }
+                let lifetime = TranscriptionLifetime()
+                return try await withTaskCancellationHandler {
+                    try await Task {
+                        try await self.transcriber.transcribe(file: path, lifetime: lifetime)
+                    }.value
+                } onCancel: {
+                    lifetime.invalidate()
+                }
+            },
+            cleanup: { [weak self] text, model, profile in
+                guard let self else {
+                    return TranscriptCleanupResult(text: text, succeeded: false)
+                }
+                let result = try await self.textModelPolicy.cleanup(
+                    text,
+                    model: model,
+                    profile: profile
+                )
+                self.mirrorOllamaReachability()
+                return result
+            }
+        )
+        audioFileTranscriptionController = controller
+        audioFilePanelController = AudioFileTranscriptionPanelController(controller: controller)
     }
 
     /// Sleep or a fast-user-switch mid-hold means the key release will never
@@ -1331,6 +1374,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             action: #selector(openDictationHistory),
             toolTip: "Daily Markdown log of every dictation, stored on this Mac"
         )
+        transcribeAudioMenuItem = addMenuItem(
+            to: menu,
+            title: "Transcribe Audio File…",
+            action: #selector(transcribeAudioFile),
+            toolTip: "Transcribe a local audio file on this Mac"
+        )
+        transcribeAudioMenuItem.isEnabled = modelLoaded
         menu.addItem(.separator())
 
         // Quick actions: the settings people flip most often, applied through
@@ -1476,6 +1526,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastErrorMenuItem?.toolTip = nil
             lastErrorMenuItem?.isHidden = true
         }
+        transcribeAudioMenuItem?.isEnabled = modelLoaded
+        transcribeAudioMenuItem?.toolTip = modelLoaded
+            ? "Transcribe a local audio file on this Mac"
+            : "Available once the speech model finishes loading"
     }
 
     // MARK: - Menu actions
@@ -1597,6 +1651,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         _ = try? PrivateStorage.openPrivateFolder(DictationHistory.folder)
+    }
+
+    @objc private func transcribeAudioFile() {
+        guard modelLoaded else { return }
+        audioFilePanelController.chooseAndTranscribeFile()
     }
 
     @objc private func openAccessibilitySettings() {
@@ -1756,4 +1815,17 @@ extension AppDelegate: NSMenuDelegate {
         }
     }
 
+}
+
+extension AppDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === transcribeAudioMenuItem {
+            return modelLoaded
+        }
+        if menuItem === statusMenuItem {
+            if case .failed = state { return true }
+            return false
+        }
+        return true
+    }
 }
