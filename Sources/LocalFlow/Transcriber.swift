@@ -125,6 +125,7 @@ actor Transcriber {
     // otherwise build several multi-hundred-MB pipelines concurrently.
     private let loadGate = TranscriptionGate()
     private var vocabularyText = ""
+    private var language: TranscriptionLanguage = .english
 
     var isLoaded: Bool { engine != nil }
 
@@ -167,13 +168,22 @@ actor Transcriber {
             throw error
         }
         await loadGate.release()
-        // Apply the vocabulary before publishing the engine so no request
-        // runs without it. Repeat if it changed during the await.
-        var appliedVocabulary: String
-        repeat {
-            appliedVocabulary = vocabularyText
-            await pipe.setVocabulary(appliedVocabulary)
-        } while appliedVocabulary != vocabularyText
+        // Apply vocabulary and language before publishing the engine so no
+        // request runs without them. Repeat if either changed during an await.
+        var appliedVocabulary: String?
+        var appliedLanguage: TranscriptionLanguage?
+        while appliedVocabulary != vocabularyText || appliedLanguage != language {
+            if appliedVocabulary != vocabularyText {
+                let target = vocabularyText
+                await pipe.setVocabulary(target)
+                appliedVocabulary = target
+            }
+            if appliedLanguage != language {
+                let target = language
+                await pipe.setLanguage(target)
+                appliedLanguage = target
+            }
+        }
 
         // The actor is reentrant across those awaits: a later load may have
         // started (and even finished) meanwhile. Last requested wins.
@@ -204,6 +214,13 @@ actor Transcriber {
     func setVocabulary(_ terms: String) async {
         vocabularyText = terms
         await engine?.setVocabulary(terms)
+    }
+
+    /// Language preference for speech decoding. Re-applied to every engine
+    /// this actor loads.
+    func setLanguage(_ language: TranscriptionLanguage) async {
+        self.language = language
+        await engine?.setLanguage(language)
     }
 
     /// `lowEnergy` marks audio whose RMS was near silence: Whisper reliably

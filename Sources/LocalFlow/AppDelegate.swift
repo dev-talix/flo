@@ -339,7 +339,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Settings.cleanupEnabled || Settings.commandModeEnabled {
             probeOllama()
         }
-        Task { await transcriber.setVocabulary(Settings.effectiveVocabulary) }
+        Task {
+            await transcriber.setVocabulary(Settings.effectiveVocabulary)
+            await transcriber.setLanguage(Settings.speechLanguage)
+        }
         // Called on the audio thread; overlay.push hops to main internally.
         let overlay = self.overlay
         recorder.onLevel = { level in overlay.push(level: level) }
@@ -402,6 +405,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 refreshDecoderVocabulary: { [weak self] terms in
                     guard let transcriber = self?.transcriber else { return }
                     Task { await transcriber.setVocabulary(terms) }
+                },
+                applySpeechLanguage: { [weak self] language in
+                    guard let transcriber = self?.transcriber else { return }
+                    Task { await transcriber.setLanguage(language) }
                 }
             ),
             loginItem: .init(

@@ -35,6 +35,7 @@ final class SettingsModel: ObservableObject {
     @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
     @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
     @Published var whisperModel: String = Settings.defaultWhisperModel { didSet { forward(oldValue != whisperModel, .whisperModel(whisperModel)) } }
+    @Published var speechLanguage: TranscriptionLanguage = .english { didSet { forward(oldValue != speechLanguage, .speechLanguage(speechLanguage)) } }
     @Published var micUID: String? = nil { didSet { forward(oldValue != micUID, .microphone(micUID)) } }
     @Published var cleanupEnabled = false { didSet { forward(oldValue != cleanupEnabled, .cleanupEnabled(cleanupEnabled)) } }
     @Published var literalFormatting = false { didSet { forward(oldValue != literalFormatting, .literalFormatting(literalFormatting)) } }
@@ -156,6 +157,7 @@ final class SettingsModel: ObservableObject {
         let v = settingsApplication.values
         hotkey = v.hotkey
         whisperModel = v.whisperModel
+        speechLanguage = v.speechLanguage
         micUID = v.microphoneUID
         automaticUpdates = v.automaticUpdates
         startAtLogin = v.startAtLogin
@@ -548,7 +550,7 @@ struct SettingsView: View {
 
     private var dictationPane: some View {
         Form {
-            Section("Transcription") {
+            Section {
                 Picker("Speech model", selection: $model.whisperModel) {
                     ForEach(TranscriptionModel.groups, id: \.self) { group in
                         Section(group) {
@@ -556,6 +558,15 @@ struct SettingsView: View {
                                 Text(entry.label).tag(entry.id)
                             }
                         }
+                    }
+                }
+
+                Picker("Language", selection: $model.speechLanguage) {
+                    Text(TranscriptionLanguage.english.label).tag(TranscriptionLanguage.english)
+                    Text(TranscriptionLanguage.auto.label).tag(TranscriptionLanguage.auto)
+                    Divider()
+                    ForEach(TranscriptionLanguage.allCases.filter { $0 != .english && $0 != .auto }) { language in
+                        Text(language.label).tag(language)
                     }
                 }
 
@@ -569,6 +580,10 @@ struct SettingsView: View {
                             .tag(Optional(uid))
                     }
                 }
+            } header: {
+                Text("Transcription")
+            } footer: {
+                captionFooter("Defaults to English for Whisper models. Choose Auto-detect or a specific language when using multilingual Whisper models (Large v3 or Large v3 Turbo); English-only models always transcribe English. Parakeet TDT 0.6B v3 auto-detects across 25 European languages automatically.")
             }
 
             Section {

@@ -24,6 +24,7 @@ enum Settings {
     enum Key {
         static let hotkey = "hotkey"
         static let whisperModel = "whisperModel"
+        static let speechLanguage = "speechLanguage"
         static let cleanupEnabled = "cleanupEnabled"
         static let literalFormatting = "literalFormatting"
         static let ollamaModel = "ollamaModel"
@@ -64,6 +65,13 @@ enum Settings {
     static var whisperModel: String {
         get { defaults.string(forKey: Key.whisperModel) ?? defaultWhisperModel }
         set { defaults.set(newValue, forKey: Key.whisperModel) }
+    }
+
+    /// Language preference for Whisper decoding (`.english` by default, or
+    /// `.auto` for per-utterance detection on multilingual models).
+    static var speechLanguage: TranscriptionLanguage {
+        get { loadRawValue(from: defaults, key: Key.speechLanguage, default: .english) }
+        set { defaults.set(newValue.rawValue, forKey: Key.speechLanguage) }
     }
 
     /// Comma-separated names and jargon (people, products, acronyms) to
