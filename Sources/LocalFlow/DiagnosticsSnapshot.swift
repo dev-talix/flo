@@ -12,7 +12,7 @@ struct DiagnosticsSnapshot: Sendable {
 
         var dispatchMs: Double? {
             events.first {
-                ($0.name == .pasteDispatched || $0.name == .typingDispatched)
+                ($0.name == .pasteDispatched || $0.name == .typingDispatched || $0.name == .accessibilityDispatched)
                     && $0.status == .success && $0.sinceReleaseMs != nil
             }?.sinceReleaseMs
         }
