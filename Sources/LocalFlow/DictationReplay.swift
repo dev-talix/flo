@@ -126,7 +126,8 @@ enum DictationReplay {
                     return try await LocalTextModelPolicy.shared.cleanup(
                         request.text,
                         model: request.context.ollamaModel,
-                        profile: request.context.styleProfile
+                        profile: request.context.styleProfile,
+                        customPrompt: request.context.customStylePrompt
                     )
                 } catch is CancellationError {
                     return TranscriptCleanupResult(text: request.text, succeeded: false)

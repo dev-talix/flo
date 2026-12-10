@@ -35,9 +35,15 @@ enum TranscriptCleanup {
     """
 
     /// The full instruction set for one dictation: the base rules plus the
-    /// house style for whatever app the text is going into.
-    static func instructions(for profile: AppStyleProfile) -> String {
-        systemPrompt + "\n\n" + profile.styleInstruction
+    /// house style for whatever app the text is going into, optionally
+    /// followed by user-supplied app-specific guidance.
+    static func instructions(for profile: AppStyleProfile, customPrompt: String? = nil) -> String {
+        let base = systemPrompt + "\n\n" + profile.styleInstruction
+        guard let extra = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !extra.isEmpty else {
+            return base
+        }
+        return base + "\n\nApp-specific guidance: " + extra
     }
 
     /// Sanity-checks a cleaner's output; a misfired cleaner (empty answer,
@@ -147,10 +153,11 @@ enum AppleIntelligenceCleaner {
 
     static func generateCleanup(
         _ rawText: String,
-        profile: AppStyleProfile = .general
+        profile: AppStyleProfile = .general,
+        customPrompt: String? = nil
     ) async throws -> TextModelGeneration {
         try await respond(
-            instructions: TranscriptCleanup.instructions(for: profile),
+            instructions: TranscriptCleanup.instructions(for: profile, customPrompt: customPrompt),
             prompt: rawText,
             temperature: 0.1,
             fallback: rawText
@@ -165,7 +172,19 @@ final class AppleIntelligenceTextModelBackend: AppleTextModelBackend {
     }
 
     func cleanup(_ text: String, profile: AppStyleProfile) async throws -> TextModelGeneration {
-        try await AppleIntelligenceCleaner.generateCleanup(text, profile: profile)
+        try await cleanup(text, profile: profile, customPrompt: nil)
+    }
+
+    func cleanup(
+        _ text: String,
+        profile: AppStyleProfile,
+        customPrompt: String?
+    ) async throws -> TextModelGeneration {
+        try await AppleIntelligenceCleaner.generateCleanup(
+            text,
+            profile: profile,
+            customPrompt: customPrompt
+        )
     }
 
     func command(system: String, prompt: String) async throws -> TextModelGeneration {
