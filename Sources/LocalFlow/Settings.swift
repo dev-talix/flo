@@ -36,6 +36,7 @@ enum Settings {
         static let liveTranscript = "liveTranscript"
         static let inputDeviceUID = "inputDeviceUID"
         static let customVocabulary = "customVocabulary"
+        static let screenContextBiasing = "screenContextBiasing"
         static let corrections = "corrections"
         static let saveHistory = "saveHistory"
         static let saveDiagnosticRecordings = "saveDiagnosticRecordings"
@@ -89,6 +90,13 @@ enum Settings {
     static var customVocabulary: String {
         get { defaults.string(forKey: Key.customVocabulary) ?? "" }
         set { defaults.set(newValue, forKey: Key.customVocabulary) }
+    }
+
+    /// Opt-in, local-only vocabulary biasing from the active window title and
+    /// focused text field via Accessibility. Off by default.
+    static var screenContextBiasing: Bool {
+        get { defaults.bool(forKey: Key.screenContextBiasing) }
+        set { defaults.set(newValue, forKey: Key.screenContextBiasing) }
     }
 
     /// User-taught fixes for words Whisper keeps getting wrong: what it

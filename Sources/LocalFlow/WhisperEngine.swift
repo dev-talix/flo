@@ -82,6 +82,8 @@ actor WhisperEngine: SpeechEngine {
         }
     }
 
+    static let maxPromptTokens = 96
+
     /// Encoded with the loaded model's tokenizer and fed to the decoder as
     /// preceding context on every transcription.
     func setVocabulary(_ terms: String) {
@@ -94,7 +96,31 @@ actor WhisperEngine: SpeechEngine {
         // the vocabulary as prose it might continue. Capped: heavy bias
         // makes the decoder hallucinate the vocabulary into silence.
         let tokens = tokenizer.encode(text: " Glossary: \(trimmed).")
-        vocabularyTokens = tokens.isEmpty ? nil : Array(tokens.prefix(96))
+        vocabularyTokens = tokens.isEmpty ? nil : Array(tokens.prefix(Self.maxPromptTokens))
+    }
+
+    /// Merges optional per-request vocabulary with the persistent saved
+    /// vocabulary tokens, capped at `maxTokens` total, without mutating
+    /// `savedTokens`.
+    static func mergedPromptTokens(
+        savedTokens: [Int]?,
+        extraVocabulary: String?,
+        maxTokens: Int = maxPromptTokens,
+        encode: (String) -> [Int]
+    ) -> [Int]? {
+        guard maxTokens > 0 else { return nil }
+        let base = savedTokens.map { Array($0.prefix(maxTokens)) } ?? []
+        let trimmedExtra = extraVocabulary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedExtra.isEmpty else {
+            return base.isEmpty ? nil : base
+        }
+        guard base.count < maxTokens else {
+            return base
+        }
+        let prompt = base.isEmpty ? " Glossary: \(trimmedExtra)." : " Context: \(trimmedExtra)."
+        let extraTokens = encode(prompt)
+        let merged = Array((base + extraTokens).prefix(maxTokens))
+        return merged.isEmpty ? nil : merged
     }
 
     func setLanguage(_ language: TranscriptionLanguage) {
@@ -110,12 +136,29 @@ actor WhisperEngine: SpeechEngine {
     }
 
     func transcribe(samples: [Float], lowEnergy: Bool) async throws -> EngineTranscription {
-        try await transcribe(samples: samples, lowEnergy: lowEnergy, purpose: .authoritative)
+        try await transcribe(samples: samples, lowEnergy: lowEnergy, purpose: .authoritative, extraVocabulary: nil)
     }
 
     func transcribe(samples: [Float], lowEnergy: Bool, purpose: TranscriptionPurpose) async throws -> EngineTranscription {
+        try await transcribe(samples: samples, lowEnergy: lowEnergy, purpose: purpose, extraVocabulary: nil)
+    }
+
+    func transcribe(
+        samples: [Float],
+        lowEnergy: Bool,
+        purpose: TranscriptionPurpose,
+        extraVocabulary: String?
+    ) async throws -> EngineTranscription {
         var options = Self.decodingOptions(lowEnergy: lowEnergy, purpose: purpose, language: language)
-        options.promptTokens = vocabularyTokens
+        if let tokenizer = pipeline.tokenizer {
+            options.promptTokens = Self.mergedPromptTokens(
+                savedTokens: vocabularyTokens,
+                extraVocabulary: extraVocabulary,
+                encode: { tokenizer.encode(text: $0) }
+            )
+        } else {
+            options.promptTokens = vocabularyTokens
+        }
         let results = try await pipeline.transcribe(
             audioArray: samples,
             decodeOptions: options

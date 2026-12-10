@@ -26,6 +26,7 @@ final class SettingsApplication {
         var theme: HudTheme
         var soundCues: Bool
         var customVocabulary: String
+        var screenContextBiasing: Bool
         var corrections: [Correction]
         var ollamaModel: String
         var ollamaCommandModel: String
@@ -52,6 +53,7 @@ final class SettingsApplication {
         case theme(HudTheme)
         case soundCues(Bool)
         case customVocabulary(String)
+        case screenContextBiasing(Bool)
         case corrections([Correction])
         case ollamaModel(String)
         case ollamaCommandModel(String)
@@ -157,6 +159,7 @@ final class SettingsApplication {
             theme: Settings.loadRawValue(from: defaults, key: Settings.Key.hudTheme, default: .classic),
             soundCues: Settings.loadBool(from: defaults, key: Settings.Key.soundCues, default: true),
             customVocabulary: defaults.string(forKey: Settings.Key.customVocabulary) ?? "",
+            screenContextBiasing: Settings.loadBool(from: defaults, key: Settings.Key.screenContextBiasing, default: false),
             corrections: Settings.loadCorrections(from: defaults).map { Correction(wrong: $0.wrong, right: $0.right) },
             ollamaModel: defaults.string(forKey: Settings.Key.ollamaModel) ?? "s1-mini",
             ollamaCommandModel: defaults.string(forKey: Settings.Key.ollamaCommandModel) ?? "gemma3:4b",
@@ -184,6 +187,7 @@ final class SettingsApplication {
         defaults.set(loaded.theme.rawValue, forKey: Settings.Key.hudTheme)
         defaults.set(loaded.soundCues, forKey: Settings.Key.soundCues)
         defaults.set(loaded.customVocabulary, forKey: Settings.Key.customVocabulary)
+        defaults.set(loaded.screenContextBiasing, forKey: Settings.Key.screenContextBiasing)
         defaults.set(Self.encodedCorrections(loaded.corrections), forKey: Settings.Key.corrections)
         defaults.set(loaded.ollamaModel, forKey: Settings.Key.ollamaModel)
         defaults.set(loaded.ollamaCommandModel, forKey: Settings.Key.ollamaCommandModel)
@@ -265,6 +269,9 @@ final class SettingsApplication {
             update(\.customVocabulary, to: vocabulary, key: Settings.Key.customVocabulary, effect: { _ in
                 effects.refreshDecoderVocabulary(Self.effectiveVocabulary(from: values))
             })
+
+        case .screenContextBiasing(let enabled):
+            update(\.screenContextBiasing, to: enabled, key: Settings.Key.screenContextBiasing)
 
         case .corrections(let corrections):
             update(\.corrections, to: corrections, key: Settings.Key.corrections, encode: Self.encodedCorrections, effect: { _ in

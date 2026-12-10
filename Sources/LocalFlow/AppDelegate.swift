@@ -1051,7 +1051,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func beginDictationSession(recordingID: UUID, resolvedStyle: ResolvedDictationStyle? = nil) {
         cancelActiveDictationSession()
-        let context = captureDictationContext(resolvedStyle: resolvedStyle)
+        var context = captureDictationContext(resolvedStyle: resolvedStyle)
+        if Settings.screenContextBiasing,
+           TranscriptionModel.engine(forID: Settings.whisperModel) == .whisper {
+            let terms = ScreenContextExtractor.captureTerms(
+                existingVocabulary: Settings.effectiveVocabulary
+            )
+            context.contextVocabulary = terms.joined(separator: ", ")
+        }
         let generation = dictationDelivery.begin(.init(
             context: context,
             trace: activeDictationTrace,

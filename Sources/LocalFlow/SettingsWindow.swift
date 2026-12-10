@@ -95,6 +95,7 @@ final class SettingsModel: ObservableObject {
     @Published var ollamaCommandModel = "gemma3:4b" { didSet { forward(oldValue != ollamaCommandModel, .ollamaCommandModel(ollamaCommandModel)) } }
     @Published var commandReasoning: ReasoningLevel = .off { didSet { forward(oldValue != commandReasoning, .commandReasoning(commandReasoning)) } }
     @Published var customVocabulary = "" { didSet { forward(oldValue != customVocabulary, .customVocabulary(customVocabulary)) } }
+    @Published var screenContextBiasing = false { didSet { forward(oldValue != screenContextBiasing, .screenContextBiasing(screenContextBiasing)) } }
     @Published var keepMicWarm = true { didSet { forward(oldValue != keepMicWarm, .keepMicWarm(keepMicWarm)) } }
     @Published var liveTranscript = true { didSet { forward(oldValue != liveTranscript, .liveTranscript(liveTranscript)) } }
     @Published var startAtLogin = false { didSet { forward(oldValue != startAtLogin, .startAtLogin(startAtLogin)) } }
@@ -402,6 +403,7 @@ final class SettingsModel: ObservableObject {
         theme = v.theme
         soundCues = v.soundCues
         customVocabulary = v.customVocabulary
+        screenContextBiasing = v.screenContextBiasing
         ollamaModel = v.ollamaModel
         ollamaCommandModel = v.ollamaCommandModel
         commandReasoning = v.commandReasoning
@@ -1217,6 +1219,14 @@ struct SettingsView: View {
                 Text("Custom vocabulary")
             } footer: {
                 captionFooter("Comma-separated terms that keep getting misheard (people, projects, jargon). Whisper is biased toward them on every dictation. Parakeet fixes near misses such as \"Terrion\" for \"Tarion\" and downloads a 98 MB helper model the first time. Keep it short, a couple dozen terms at most; heavy bias can backfire.")
+            }
+
+            Section {
+                Toggle("Use active window context for vocabulary", isOn: $model.screenContextBiasing)
+            } header: {
+                Text("Screen context")
+            } footer: {
+                captionFooter("Off by default. Temporarily biases Whisper toward names and code identifiers visible in the active window or text field. Stays on this Mac, skips password fields, and is never logged.")
             }
 
             Section {

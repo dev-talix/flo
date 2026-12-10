@@ -64,6 +64,7 @@ struct DictationSessionContext {
     var ollamaModel: String = ""
     var incrementalCadence: IncrementalCadence = .whisper
     var customStylePrompt: String? = nil
+    var contextVocabulary: String = ""
 }
 
 enum DictationTranscriptionSegment: Equatable, Codable, Sendable {
@@ -105,6 +106,7 @@ struct DictationTranscriptionRequest {
     let lowEnergy: Bool
     var purpose: TranscriptionPurpose = .authoritative
     var lifetime: TranscriptionLifetime? = nil
+    var extraVocabulary: String? = nil
 }
 
 struct DictationCleanupRequest {
@@ -975,6 +977,12 @@ final class DictationSessionPipeline {
         defer { session.inferenceLifetimes.removeValue(forKey: id) }
         var request = request
         request.lifetime = lifetime
+        if request.extraVocabulary == nil {
+            let contextVocabulary = session.context.contextVocabulary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !contextVocabulary.isEmpty {
+                request.extraVocabulary = contextVocabulary
+            }
+        }
         // Disposable HUD requests (previews and HUD-only chunks) never reach
         // the final transcript. Keeping their audio and text would bloat the
         // opt-in diagnostic archive, so only the trace sees them.
