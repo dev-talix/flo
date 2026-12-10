@@ -214,7 +214,8 @@ actor Transcriber {
         samples: [Float],
         lowEnergy: Bool = false,
         purpose: TranscriptionPurpose = .authoritative,
-        lifetime: TranscriptionLifetime? = nil
+        lifetime: TranscriptionLifetime? = nil,
+        extraVocabulary: String? = nil
     ) async throws -> String {
         guard engine != nil else { throw TranscriberError.notLoaded }
         try checkPreviewBudget(purpose, model: loadedModel)
@@ -247,7 +248,12 @@ actor Transcriber {
                 trace.record(.inferenceStarted, fields: inputFields)
             }
             result = try await runInference(generation: lease.generation, purpose: purpose, model: lease.model, lifetime: lifetime) {
-                try await engine.transcribe(samples: samples, lowEnergy: lowEnergy, purpose: purpose)
+                try await engine.transcribe(
+                    samples: samples,
+                    lowEnergy: lowEnergy,
+                    purpose: purpose,
+                    extraVocabulary: extraVocabulary
+                )
             }
             try Task.checkCancellation()
             let inferenceFinishedAt = DispatchTime.now().uptimeNanoseconds
@@ -308,7 +314,13 @@ actor Transcriber {
     }
 
     func transcribe(_ request: DictationTranscriptionRequest) async throws -> String {
-        try await transcribe(samples: request.samples, lowEnergy: request.lowEnergy, purpose: request.purpose, lifetime: request.lifetime)
+        try await transcribe(
+            samples: request.samples,
+            lowEnergy: request.lowEnergy,
+            purpose: request.purpose,
+            lifetime: request.lifetime,
+            extraVocabulary: request.extraVocabulary
+        )
     }
 
     private func checkPreviewBudget(_ purpose: TranscriptionPurpose, model: String?) throws {

@@ -72,6 +72,12 @@ struct EngineTranscription: Sendable {
 protocol SpeechEngine: AnyObject, Sendable {
     func transcribe(samples: [Float], lowEnergy: Bool) async throws -> EngineTranscription
     func transcribe(samples: [Float], lowEnergy: Bool, purpose: TranscriptionPurpose) async throws -> EngineTranscription
+    func transcribe(
+        samples: [Float],
+        lowEnergy: Bool,
+        purpose: TranscriptionPurpose,
+        extraVocabulary: String?
+    ) async throws -> EngineTranscription
     /// Names and jargon to bias decoding toward. Engines without a decoder
     /// prompt ignore it.
     func setVocabulary(_ terms: String) async
@@ -84,6 +90,16 @@ extension SpeechEngine {
     // Engines without a cheaper preview decoder keep their existing behavior.
     func transcribe(samples: [Float], lowEnergy: Bool, purpose: TranscriptionPurpose) async throws -> EngineTranscription {
         try await transcribe(samples: samples, lowEnergy: lowEnergy)
+    }
+
+    // Engines without per-request decoder prompts ignore transient context vocabulary.
+    func transcribe(
+        samples: [Float],
+        lowEnergy: Bool,
+        purpose: TranscriptionPurpose,
+        extraVocabulary: String?
+    ) async throws -> EngineTranscription {
+        try await transcribe(samples: samples, lowEnergy: lowEnergy, purpose: purpose)
     }
 
     func inferenceStartFields(lowEnergy: Bool) async -> [DictationTrace.Field: Double] { [:] }
