@@ -4,10 +4,11 @@ import WhisperKit
 /// Wraps one WhisperKit pipeline: loads a CoreML Whisper model (downloaded on
 /// first use from the argmaxinc/whisperkit-coreml registry) and transcribes
 /// 16 kHz mono Float32 sample buffers. Being an actor serializes decoding
-/// options with vocabulary changes.
+/// options with vocabulary and language changes.
 actor WhisperEngine: SpeechEngine {
     private let pipeline: WhisperKit
     private var vocabularyTokens: [Int]?
+    private var language: TranscriptionLanguage = .english
 
     init(pipeline: WhisperKit) {
         self.pipeline = pipeline
@@ -96,12 +97,16 @@ actor WhisperEngine: SpeechEngine {
         vocabularyTokens = tokens.isEmpty ? nil : Array(tokens.prefix(96))
     }
 
+    func setLanguage(_ language: TranscriptionLanguage) {
+        self.language = language
+    }
+
     func inferenceStartFields(lowEnergy: Bool) -> [DictationTrace.Field: Double] {
         inferenceStartFields(lowEnergy: lowEnergy, purpose: .authoritative)
     }
 
     func inferenceStartFields(lowEnergy: Bool, purpose: TranscriptionPurpose) -> [DictationTrace.Field: Double] {
-        [.temperatureFallbackLimit: Double(Self.decodingOptions(lowEnergy: lowEnergy, purpose: purpose).temperatureFallbackCount)]
+        [.temperatureFallbackLimit: Double(Self.decodingOptions(lowEnergy: lowEnergy, purpose: purpose, language: language).temperatureFallbackCount)]
     }
 
     func transcribe(samples: [Float], lowEnergy: Bool) async throws -> EngineTranscription {
@@ -109,7 +114,7 @@ actor WhisperEngine: SpeechEngine {
     }
 
     func transcribe(samples: [Float], lowEnergy: Bool, purpose: TranscriptionPurpose) async throws -> EngineTranscription {
-        var options = Self.decodingOptions(lowEnergy: lowEnergy, purpose: purpose)
+        var options = Self.decodingOptions(lowEnergy: lowEnergy, purpose: purpose, language: language)
         options.promptTokens = vocabularyTokens
         let results = try await pipeline.transcribe(
             audioArray: samples,
@@ -125,8 +130,14 @@ actor WhisperEngine: SpeechEngine {
         )
     }
 
-    static func decodingOptions(lowEnergy: Bool, purpose: TranscriptionPurpose) -> DecodingOptions {
+    static func decodingOptions(
+        lowEnergy: Bool,
+        purpose: TranscriptionPurpose,
+        language: TranscriptionLanguage = .english
+    ) -> DecodingOptions {
         var options = Self.decodingOptions
+        options.language = language.whisperLanguageCode
+        options.detectLanguage = language.usesLanguageDetection
         // Near-silent audio can spend six decoder attempts inventing text.
         // Keep the deterministic pass; the pipeline still recovers an unknown
         // empty result using its original audio. Disposable previews use the

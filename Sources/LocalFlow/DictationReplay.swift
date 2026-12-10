@@ -111,6 +111,7 @@ enum DictationReplay {
         let transcriber = Transcriber()
         let loadStarted = DispatchTime.now().uptimeNanoseconds
         await transcriber.setVocabulary(Settings.effectiveVocabulary)
+        await transcriber.setLanguage(Settings.speechLanguage)
         try await transcriber.load(model: options.whisperModel)
         writeStderr(
             "replay model load: \(milliseconds(since: loadStarted))ms (\(options.whisperModel))\n"
