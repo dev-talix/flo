@@ -5,7 +5,14 @@ import SwiftUI
 struct RecentDictation: Identifiable {
     let id = UUID()
     let text: String
-    let at = Date()
+    let styleProfile: AppStyleProfile
+    let at: Date
+
+    init(text: String, styleProfile: AppStyleProfile = .general, at: Date = Date()) {
+        self.text = text
+        self.styleProfile = styleProfile
+        self.at = at
+    }
 }
 
 /// One learned fix: what Whisper heard vs. what it should have written.
@@ -28,9 +35,18 @@ struct SnippetPair: Identifiable, Equatable {
 /// persists changes and updates running objects through its injected effects.
 @MainActor
 final class SettingsModel: ObservableObject {
+    typealias RepolishHandler = @MainActor (RecentDictation) async -> RepolishLastDictation.Outcome
+
     private let settingsApplication: SettingsApplication
     private let historyWriter: DictationHistoryWriter
+    private let textModelPolicy: LocalTextModelPolicy
+    private let onRepolish: RepolishHandler?
+    private let copyToPasteboard: @MainActor (String) -> Void
     private var isSynchronizingApplicationValues = false
+    private var historyPaneVisible = false
+    private var lastHistorySearchQuery = ""
+    private var historySearchGeneration = 0
+    private var repolishStatusWorkItem: DispatchWorkItem?
 
     @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
     @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
@@ -113,14 +129,130 @@ final class SettingsModel: ObservableObject {
     @Published var lastIssue: UserFacingIssue?
 
     @Published private(set) var deletingHistory = false
+    @Published private(set) var historySearchResults: [DictationHistoryEntry] = []
+    @Published private(set) var searchingHistory = false
+    @Published private(set) var repolishingDictationID: UUID?
+    @Published private(set) var repolishStatusMessage: String?
+
+    var isRepolishing: Bool { repolishingDictationID != nil }
 
     init(
         settingsApplication: SettingsApplication,
-        historyWriter: DictationHistoryWriter = DictationHistory.writer
+        historyWriter: DictationHistoryWriter = DictationHistory.writer,
+        textModelPolicy: LocalTextModelPolicy? = nil,
+        onRepolish: RepolishHandler? = nil,
+        copyToPasteboard: @escaping @MainActor (String) -> Void = SettingsModel.writeToGeneralPasteboard
     ) {
         self.settingsApplication = settingsApplication
         self.historyWriter = historyWriter
+        self.textModelPolicy = textModelPolicy ?? .shared
+        self.onRepolish = onRepolish
+        self.copyToPasteboard = copyToPasteboard
         synchronizeApplicationValues()
+    }
+
+    static func writeToGeneralPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func copyText(_ text: String) {
+        copyToPasteboard(text)
+    }
+
+    func setHistoryPaneVisible(_ visible: Bool, query: String) {
+        historyPaneVisible = visible
+        lastHistorySearchQuery = query
+        if visible {
+            searchHistory(query: query)
+        }
+    }
+
+    func searchHistory(query: String, limit: Int = 200) {
+        lastHistorySearchQuery = query
+        historySearchGeneration += 1
+        let generation = historySearchGeneration
+        searchingHistory = true
+        historyWriter.search(query: query, limit: limit) { [weak self] entries in
+            guard let self, self.historySearchGeneration == generation else { return }
+            self.searchingHistory = false
+            self.historySearchResults = entries
+        }
+    }
+
+    func beginRepolishing(_ dictationID: UUID) {
+        repolishingDictationID = dictationID
+        repolishStatusWorkItem?.cancel()
+        repolishStatusMessage = nil
+    }
+
+    func endRepolishing() {
+        repolishingDictationID = nil
+    }
+
+    func setRepolishStatus(_ message: String?) {
+        repolishStatusWorkItem?.cancel()
+        repolishStatusMessage = message
+        guard let message else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.repolishStatusMessage == message else { return }
+            self.repolishStatusMessage = nil
+        }
+        repolishStatusWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+    }
+
+    @discardableResult
+    func repolish(_ dictation: RecentDictation) async -> RepolishLastDictation.Outcome {
+        guard !isRepolishing else {
+            return .unavailable(
+                original: dictation.text,
+                issue: UserFacingIssue(
+                    summary: "Polish already in progress",
+                    details: "Wait for the current polish request to finish."
+                )
+            )
+        }
+        beginRepolishing(dictation.id)
+        defer { endRepolishing() }
+
+        if let onRepolish {
+            return await onRepolish(dictation)
+        }
+
+        let outcome = await RepolishLastDictation.polish(
+            dictation.text,
+            model: ollamaModel,
+            profile: dictation.styleProfile,
+            policy: textModelPolicy
+        )
+        switch outcome {
+        case .polished(let polished):
+            copyToPasteboard(polished)
+            if polished != dictation.text {
+                if saveHistory {
+                    historyWriter.record(polished)
+                }
+                recentDictations.insert(
+                    RecentDictation(text: polished, styleProfile: dictation.styleProfile),
+                    at: 0
+                )
+                if recentDictations.count > 5 { recentDictations.removeLast() }
+                if historyPaneVisible {
+                    searchHistory(query: lastHistorySearchQuery)
+                }
+            }
+            lastIssue = nil
+            setRepolishStatus(
+                polished == dictation.text
+                    ? "Already clean — copied to clipboard."
+                    : "Polished text copied to clipboard."
+            )
+        case .unavailable(_, let issue):
+            lastIssue = issue
+        }
+        return outcome
     }
 
     func deleteHistory() {
@@ -135,6 +267,7 @@ final class SettingsModel: ObservableObject {
                     details: "Some saved dictations may remain. Try again. \(error.localizedDescription)"
                 )
             }
+            self.searchHistory(query: self.lastHistorySearchQuery)
         }
     }
 
@@ -197,6 +330,9 @@ final class SettingsModel: ObservableObject {
         Task { [weak self] in
             let models = await LocalTextModelPolicy.shared.installedOllamaModels(forceRefresh: true)
             self?.availableOllamaModels = models
+        }
+        if historyPaneVisible {
+            searchHistory(query: lastHistorySearchQuery)
         }
     }
 }
@@ -383,6 +519,7 @@ struct SettingsView: View {
     @State private var diagnosticFileError: String?
     @State private var newSnippetTrigger = ""
     @State private var newSnippetExpansion = ""
+    @State private var historySearchQuery = ""
 
     private var cleanupLabel: String {
         AppleIntelligenceCleaner.isAvailable
@@ -767,6 +904,11 @@ struct SettingsView: View {
     private var historyPane: some View {
         Form {
             Section {
+                if let status = model.repolishStatusMessage {
+                    Label(status, systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if model.recentDictations.isEmpty {
                     Text("Nothing dictated yet this session.")
                         .font(.caption)
@@ -786,10 +928,23 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
-                            Button("Copy") {
-                                let pasteboard = NSPasteboard.general
-                                pasteboard.clearContents()
-                                pasteboard.setString(dictation.text, forType: .string)
+                            HStack(spacing: 6) {
+                                Button {
+                                    Task { await model.repolish(dictation) }
+                                } label: {
+                                    if model.repolishingDictationID == dictation.id {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Text("Polish")
+                                    }
+                                }
+                                .disabled(model.isRepolishing)
+                                .help("Clean up this dictation locally and copy the result to the clipboard")
+
+                                Button("Copy") {
+                                    model.copyText(dictation.text)
+                                }
                             }
                         }
                     }
@@ -797,7 +952,83 @@ struct SettingsView: View {
             } header: {
                 Text("Recent dictations")
             } footer: {
-                captionFooter("The last five this session. The full history lives in the daily log below.")
+                captionFooter("The last five this session. Polish cleans up a dictation locally and copies the result to the clipboard.")
+            }
+
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search saved dictations…", text: $historySearchQuery)
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                    if !historySearchQuery.isEmpty {
+                        Button {
+                            historySearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear search")
+                        .accessibilityLabel("Clear search")
+                    }
+                    if model.searchingHistory {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                if model.historySearchResults.isEmpty {
+                    if !model.searchingHistory {
+                        let trimmed = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text(trimmed.isEmpty
+                            ? "No saved dictations yet."
+                            : "No saved dictations match “\(trimmed)”.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(model.historySearchResults.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 {
+                                    Divider()
+                                }
+                                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.text)
+                                            .lineLimit(4)
+                                            .textSelection(.enabled)
+                                        Text("\(entry.day) · \(entry.time)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Button("Copy") {
+                                        model.copyText(entry.text)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                            }
+                        }
+                    }
+                    .frame(height: min(max(CGFloat(model.historySearchResults.count) * 64, 76), 240))
+                }
+            } header: {
+                Text("Search history")
+            } footer: {
+                let count = model.historySearchResults.count
+                let trimmed = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if count > 0 {
+                    captionFooter(
+                        trimmed.isEmpty
+                            ? "Showing \(count == 1 ? "1 recent saved dictation" : "\(count) recent saved dictations") from your daily logs."
+                            : "\(count == 1 ? "1 matching dictation" : "\(count) matching dictations") in your daily logs."
+                    )
+                } else {
+                    captionFooter("Searches daily Markdown history logs stored on this Mac.")
+                }
             }
 
             Section {
@@ -882,9 +1113,19 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            model.setHistoryPaneVisible(true, query: historySearchQuery)
             if DictationDiagnosticStore.shared.hasWriteFailure {
                 diagnosticFileError = Self.diagnosticSaveFailedMessage
             }
+        }
+        .onDisappear {
+            model.setHistoryPaneVisible(false, query: historySearchQuery)
+        }
+        .onChange(of: historySearchQuery) { _, newValue in
+            model.searchHistory(query: newValue)
+        }
+        .onChange(of: model.recentDictations.first?.id) { _, _ in
+            model.searchHistory(query: historySearchQuery)
         }
         .onReceive(NotificationCenter.default.publisher(for: DictationDiagnosticStore.writeFailedNotification)) { _ in
             diagnosticFileError = Self.diagnosticSaveFailedMessage

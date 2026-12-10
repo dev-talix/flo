@@ -16,6 +16,7 @@ final class DictationDelivery {
         let hudGeneration: Int?
         let duration: Double
         let cleanupEnabled: Bool
+        let styleProfile: AppStyleProfile
     }
 
     private struct Pending {
@@ -29,7 +30,7 @@ final class DictationDelivery {
     private let transcribe: DictationSessionPipeline.Transcribe
     private let cleanup: DictationSessionPipeline.Cleanup
     private let inject: Inject
-    private let recordTranscript: (String) -> Void
+    private let recordTranscript: (String, AppStyleProfile) -> Void
     private let onOutcome: (DictationSessionOutcome, Release) -> Void
     private let onCancelled: (Release) -> Void
     private let onCommandCancelled: (Int) -> Void
@@ -76,7 +77,8 @@ final class DictationDelivery {
         transcribe: @escaping DictationSessionPipeline.Transcribe,
         cleanup: @escaping DictationSessionPipeline.Cleanup,
         inject: @escaping Inject,
-        recordTranscript: @escaping (String) -> Void,
+        recordTranscript: @escaping (String) -> Void = { _ in },
+        recordStyledTranscript: ((String, AppStyleProfile) -> Void)? = nil,
         onOutcome: @escaping (DictationSessionOutcome, Release) -> Void,
         onPartialTranscript: @escaping (Int, String) -> Void = { _, _ in },
         onCancelled: @escaping (Release) -> Void,
@@ -87,7 +89,7 @@ final class DictationDelivery {
         self.transcribe = transcribe
         self.cleanup = cleanup
         self.inject = inject
-        self.recordTranscript = recordTranscript
+        self.recordTranscript = recordStyledTranscript ?? { text, _ in recordTranscript(text) }
         self.onOutcome = onOutcome
         self.onCancelled = onCancelled
         self.onCommandCancelled = onCommandCancelled
@@ -124,7 +126,8 @@ final class DictationDelivery {
         let sequence = audio.isAdmitted ? injections.begin(kind: .dictation, trace: configuration.trace) : nil
         pending[generation] = Pending(sequence: sequence, samples: samples, release: Release(
             releasedAt: releasedAt, hudGeneration: hudGeneration, duration: audio.duration,
-            cleanupEnabled: configuration.context.cleanupEnabled
+            cleanupEnabled: configuration.context.cleanupEnabled,
+            styleProfile: configuration.context.styleProfile
         ))
         if let sequence { generationsBySequence[sequence] = generation }
         pipeline.recordCapturedAudio(generation: generation, samples: samples, nativeAudio: nativeAudio)
@@ -164,7 +167,7 @@ final class DictationDelivery {
 
     func completeCommand(_ sequence: Int, with outcome: InjectionCoordinator.Outcome) {
         guard pendingCommands.remove(sequence) != nil else { return }
-        if case .inject(let text, _) = outcome { recordTranscript(text) }
+        if case .inject(let text, _) = outcome { recordTranscript(text, .general) }
         injections.complete(sequence, with: outcome)
     }
 
@@ -175,7 +178,7 @@ final class DictationDelivery {
         if let sequence = completed.sequence { generationsBySequence.removeValue(forKey: sequence) }
         switch outcome {
         case .finalTranscript(_, let text):
-            recordTranscript(text)
+            recordTranscript(text, completed.release.styleProfile)
             if let sequence = completed.sequence { injections.complete(sequence, with: .inject(text)) }
         case .emptyTranscript, .failed:
             retrySamples.append(completed.samples)
