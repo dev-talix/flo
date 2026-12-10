@@ -2,39 +2,22 @@
 
 ## [1.14.0](https://github.com/dev-talix/flo/compare/v1.13.0...v1.14.0) (2026-12-10)
 
-
 ### Features
 
-* add double-tap hands-free dictation lock mode ([e29348d](https://github.com/dev-talix/flo/commit/e29348d29e2fe54c38462e1d694da61f3c3ff633))
-* add double-tap hands-free dictation lock mode ([be4d2a3](https://github.com/dev-talix/flo/commit/be4d2a3bb0d848efc4c5d1c88db4148950b94097))
-* add menu bar audio file transcription window ([145424a](https://github.com/dev-talix/flo/commit/145424a2d201845f09ac8b6a8c91c303fe5c17d0))
-* add menu bar audio file transcription window ([2d1fd1c](https://github.com/dev-talix/flo/commit/2d1fd1c50774355db0362fa2f349f89a086e7dd4))
-* add multilingual and auto-detect dictation language setting ([5b1225e](https://github.com/dev-talix/flo/commit/5b1225ecb2ba65fe3051106ec1a0b77a6fa1cddc))
-* add multilingual and auto-detect dictation language setting ([0dbb2d7](https://github.com/dev-talix/flo/commit/0dbb2d7e250580f69e0a7163683d97b2559555c6))
-* add opt-in local screen context vocabulary biasing ([519d657](https://github.com/dev-talix/flo/commit/519d657293cfa39303ad903fb2c64f67f9bdf295))
-* add opt-in local screen context vocabulary biasing ([2d638a0](https://github.com/dev-talix/flo/commit/2d638a0610ba156b73d07b76d5c4cd19af163c36))
-* add per-app dictation formatting, cleanup, and custom prompt rules ([8a54cf6](https://github.com/dev-talix/flo/commit/8a54cf64c3555b18a02d0c8e17e62956748d7633))
-* add per-app dictation formatting, cleanup, and custom prompt rules ([a8e2dc3](https://github.com/dev-talix/flo/commit/a8e2dc3747bfa41cae86b3aec1aa1bf5c3b58c95))
-* add searchable dictation history and re-polish last dictation action ([6233717](https://github.com/dev-talix/flo/commit/623371715b38868b168291814bbb1903c6353db4))
-* add searchable dictation history and re-polish last dictation action ([98ed01f](https://github.com/dev-talix/flo/commit/98ed01f086b0ed94cf8b37e31238af73c00a8201))
-* add three-step first-run onboarding setup window ([974ace4](https://github.com/dev-talix/flo/commit/974ace4611f487c03abd7082da6c34ffe6528627))
-* add three-step first-run onboarding setup window ([fd4d185](https://github.com/dev-talix/flo/commit/fd4d185952eb940b2fa2983a31b1ac70ae40941b))
-
+* Double-tap the dictation shortcut to lock hands-free recording, then tap again to stop and paste. Toggle this in Settings > General. ([#83](https://github.com/dev-talix/flo/pull/83))
+* Choose English, Auto-detect, or 26 supported dictation languages for Whisper in Settings > Dictation. ([#81](https://github.com/dev-talix/flo/pull/81))
+* Add per-app rules in Settings > Cleanup to override Fast/Polished mode, literal formatting, writing style, or custom cleanup instructions for specific apps. ([#84](https://github.com/dev-talix/flo/pull/84))
+* Opt in to local screen-context vocabulary biasing in Settings > Text so Whisper temporarily recognizes names and identifiers visible in the active window or text field without logging them. ([#88](https://github.com/dev-talix/flo/pull/88))
+* Search saved dictations directly in Settings > History and re-polish the last dictation on demand from the menu bar or Settings. ([#86](https://github.com/dev-talix/flo/pull/86))
+* Transcribe local audio files from the menu bar ("Transcribe Audio File…") or by dropping files onto Flo, then copy or export the result as Markdown. ([#85](https://github.com/dev-talix/flo/pull/85))
+* Added a compact three-step Setup Guide for new installs covering Microphone access, Accessibility permission, and speech model selection. ([#87](https://github.com/dev-talix/flo/pull/87))
 
 ### Performance
 
-* cache Ollama model list, retain prewarmed Apple session, and overlap command capture ([0391f11](https://github.com/dev-talix/flo/commit/0391f117743981a76ff899f30f62ed7e436dd20d))
-* cache Ollama model list, retain prewarmed Apple session, and overlap command capture ([cb64a45](https://github.com/dev-talix/flo/commit/cb64a45631d5744fa7e07a8118cd706560e2b980))
-* complete hotkey probe immediately and run launch log recovery async ([b22dc1d](https://github.com/dev-talix/flo/commit/b22dc1da0ac4dccb0e011297a8c3a7b1999a2a52))
-* complete hotkey probe immediately and run launch log recovery async ([e340a4f](https://github.com/dev-talix/flo/commit/e340a4f35fb5a0901af035859f2b252bbec42ed0))
-* insert text directly via Accessibility when supported and bound clipboard snapshots ([7db4fd6](https://github.com/dev-talix/flo/commit/7db4fd629fc2aa7b5df97d62ba0bfe122485c71b))
-* insert text directly via Accessibility when supported and bound clipboard snapshots ([f105a69](https://github.com/dev-talix/flo/commit/f105a6988c6c52c6c07e8bdef8c31b983b408b51))
-* share Settings gallery clock, cache WaveIcon frames, and cut HUD per-frame allocations ([9545ad9](https://github.com/dev-talix/flo/commit/9545ad9689d509e7b660e23e6acfde2b7d2ff7b8))
-* share Settings gallery clock, cache WaveIcon frames, and cut HUD per-frame allocations ([d5782fa](https://github.com/dev-talix/flo/commit/d5782faac64fdaaf46b919794bb2dc04c6a3f85c))
-* skip audio resampling while warm microphone is idle ([7d06d07](https://github.com/dev-talix/flo/commit/7d06d076dd5d0ee5620c8fc3cffb458c256f5a8b))
-* skip audio resampling while warm microphone is idle ([f3fe732](https://github.com/dev-talix/flo/commit/f3fe732a8fb3da4531b1b3aa7986fe4992161375))
-* skip discarded Parakeet chunks and HUD-only CTC rescoring ([97b26b9](https://github.com/dev-talix/flo/commit/97b26b9627b845483ce0abd67f75fb86dcef9943))
-* skip discarded Parakeet chunks and HUD-only CTC rescoring ([51e7be5](https://github.com/dev-talix/flo/commit/51e7be59b66c4cb3f775b4e8fc869b18fff1fc5a))
+* Insert text directly through Accessibility in supported native text fields without touching the clipboard, and cap clipboard snapshots at 25 MiB when falling back to paste. ([#82](https://github.com/dev-talix/flo/pull/82))
+* Cut idle CPU usage by skipping audio resampling while the warm microphone is idle and sharing one display clock across visible Settings theme previews. ([#77](https://github.com/dev-talix/flo/pull/77), [#80](https://github.com/dev-talix/flo/pull/80))
+* Speed up Parakeet dictations by skipping unused recording chunks when live transcript is off and keeping HUD-only previews off the authoritative path. ([#78](https://github.com/dev-talix/flo/pull/78))
+* Speed up launch and cleanup by completing hotkey probes immediately, recovering launch logs asynchronously, caching Ollama model lists, retaining a single-use prewarmed Apple Intelligence session, cleaning multi-snippet prose in parallel, and overlapping Command Mode microphone startup. ([#76](https://github.com/dev-talix/flo/pull/76), [#79](https://github.com/dev-talix/flo/pull/79))
 
 ## [1.13.0](https://github.com/dev-talix/flo/compare/v1.12.1...v1.13.0) (2026-11-10)
 
