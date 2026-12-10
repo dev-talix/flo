@@ -119,15 +119,19 @@ verify_release_manifest_transition() {
     RELEASE_MANIFEST_TAG="v$version"
 }
 
-verify_current_main_tip() {
+git_with_token() {
     local auth_header
+    auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64)"
+    GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+        GIT_CONFIG_VALUE_0="$auth_header" \
+        git "$@"
+}
+
+verify_current_main_tip() {
     local origin_main_sha
 
-    auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64)"
-    if ! GIT_CONFIG_COUNT=1 \
-         GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-         GIT_CONFIG_VALUE_0="$auth_header" \
-         git fetch --no-tags origin \
+    if ! git_with_token fetch --no-tags origin \
            "+refs/heads/main:refs/remotes/origin/main"; then
         echo "error: could not refresh the origin/main tip before release mutation" >&2
         return 1
@@ -140,23 +144,15 @@ verify_current_main_tip() {
 }
 
 verify_release_tag_target() {
-    local auth_header
     local remote_tag
     local tag_target
 
-    auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64)"
-    if ! remote_tag="$(GIT_CONFIG_COUNT=1 \
-        GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-        GIT_CONFIG_VALUE_0="$auth_header" \
-        git ls-remote --tags --refs origin "refs/tags/$RELEASE_TAG")"; then
+    if ! remote_tag="$(git_with_token ls-remote --tags --refs origin "refs/tags/$RELEASE_TAG")"; then
         echo "error: could not verify release tag $RELEASE_TAG" >&2
         return 1
     fi
     if [[ -n "$remote_tag" ]]; then
-        if ! GIT_CONFIG_COUNT=1 \
-             GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-             GIT_CONFIG_VALUE_0="$auth_header" \
-             git fetch --no-tags origin \
+        if ! git_with_token fetch --no-tags origin \
                "+refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"; then
             echo "error: could not fetch release tag $RELEASE_TAG" >&2
             return 1

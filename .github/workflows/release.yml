@@ -13,7 +13,7 @@ concurrency:
 jobs:
   source:
     name: Verify source revision
-    runs-on: blacksmith-6vcpu-macos-26
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
     outputs:
@@ -73,23 +73,39 @@ jobs:
           ref: ${{ needs.source.outputs.commit_sha }}
           persist-credentials: false
 
-      - name: Cache SwiftPM
+      - name: Identify Swift toolchain
+        id: toolchain
+        run: |
+          sw_vers -productVersion > "$RUNNER_TEMP/release-toolchain.txt"
+          xcodebuild -version >> "$RUNNER_TEMP/release-toolchain.txt"
+          swift --version >> "$RUNNER_TEMP/release-toolchain.txt"
+          fingerprint=$(shasum -a 256 "$RUNNER_TEMP/release-toolchain.txt" | cut -d ' ' -f 1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM packages
         uses: actions/cache@v6
         with:
-          path: |
-            ~/.swiftpm
-            .build
-          # Versioned like the CI cache key. Bump both for path or rename
-          # changes; a CI-only runner change (CI v4) needs only the CI bump.
-          key: ${{ runner.os }}-release-swiftpm-v3-${{ hashFiles('Package.resolved') }}
-          restore-keys: ${{ runner.os }}-release-swiftpm-v3-
+          path: ~/Library/Caches/org.swift.swiftpm
+          # Shared with CI so releases reuse resolved repositories and artifacts.
+          key: ${{ runner.os }}-swiftpm-packages-v1-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-packages-v1-
 
-      - name: Run tests
+      - name: Cache SwiftPM release build
+        uses: actions/cache@v6
+        with:
+          path: .build
+          # Release-only build cache (no Debug test objects). Bump when paths
+          # or manifest traits change (v4: Swift 6.2 ASR-only FluidAudio).
+          key: ${{ runner.os }}-release-build-v4-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-release-build-v4-${{ steps.toolchain.outputs.fingerprint }}-
+
+      - name: Resolve packages and verify release contract
         run: |
           set -euo pipefail
           swift package resolve
           bash Tests/ReleaseContractTests.sh
-          swift test
 
       - name: Validate release contract
         id: contract
@@ -150,22 +166,6 @@ jobs:
             exit 1
           fi
 
-      - name: Notarize app
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/Flo.app "$RUNNER_TEMP/Flo.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/Flo.zip" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait --timeout 30m
-          xcrun stapler staple build/Flo.app
-
       - name: Package DMG
         env:
           APP_VERSION: ${{ steps.contract.outputs.version }}
@@ -190,12 +190,15 @@ jobs:
         run: |
           set -euo pipefail
           DMG="dist/Flo-${APP_VERSION}.dmg"
+          # Submitting the signed DMG recursively notarizes the embedded
+          # Flo.app bundle as well, so one submission lets us staple both.
           xcrun notarytool submit "$DMG" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_APP_SPECIFIC_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
             --wait --timeout 30m
           xcrun stapler staple "$DMG"
+          xcrun stapler staple build/Flo.app
 
       - name: Verify signed artifacts
         env:
@@ -265,7 +268,8 @@ jobs:
         with:
           subject-path: dist/Flo-${{ steps.contract.outputs.version }}.dmg
 
-      - name: Upload build artifact
+      - name: Upload build artifact on failure
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: Flo-${{ steps.contract.outputs.version }}
@@ -275,7 +279,7 @@ jobs:
             dist/appcast.xml
             dist/SHA256SUMS.txt
             dist/setup-s1-mini.sh
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 14
 
       - name: Create verified draft release
@@ -344,12 +348,14 @@ jobs:
           set -euo pipefail
           source scripts/release-lib.sh
 
-          IS_DRAFT="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"
+          RELEASE_JSON="$(gh release view "$RELEASE_TAG" \
+            --json isDraft,targetCommitish,assets)"
+          IS_DRAFT="$(jq -r '.isDraft' <<< "$RELEASE_JSON")"
           if [[ "$IS_DRAFT" != "true" ]]; then
             echo "error: refusing to replace already-published release $RELEASE_TAG" >&2
             exit 1
           fi
-          EXISTING_TARGET="$(gh release view "$RELEASE_TAG" --json targetCommitish --jq .targetCommitish)"
+          EXISTING_TARGET="$(jq -r '.targetCommitish' <<< "$RELEASE_JSON")"
           if ! [[ "$EXISTING_TARGET" == "$COMMIT_SHA" ]]; then
             echo "error: draft release $RELEASE_TAG targets $EXISTING_TARGET, not $COMMIT_SHA" >&2
             exit 1
@@ -359,8 +365,7 @@ jobs:
 
           EXPECTED=$'Flo-${{ steps.contract.outputs.version }}.dmg\nFlo-${{ steps.contract.outputs.version }}.zip\nSHA256SUMS.txt\nappcast.xml\nsetup-s1-mini.sh'
           EXPECTED="$(printf '%s\n' "$EXPECTED" | LC_ALL=C sort)"
-          ACTUAL="$(gh release view "$RELEASE_TAG" --json assets \
-            --jq '.assets[].name' | LC_ALL=C sort)"
+          ACTUAL="$(jq -r '.assets[].name' <<< "$RELEASE_JSON" | LC_ALL=C sort)"
           if [[ "$ACTUAL" != "$EXPECTED" ]]; then
             echo "error: draft release assets do not match the required set" >&2
             diff -u <(printf '%s\n' "$EXPECTED") <(printf '%s\n' "$ACTUAL") || true
