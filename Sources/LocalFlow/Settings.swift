@@ -23,6 +23,7 @@ enum Settings {
 
     enum Key {
         static let hotkey = "hotkey"
+        static let handsFreeDoubleTap = "handsFreeDoubleTap"
         static let whisperModel = "whisperModel"
         static let cleanupEnabled = "cleanupEnabled"
         static let literalFormatting = "literalFormatting"
@@ -59,6 +60,13 @@ enum Settings {
     static var hotkey: HotkeyManager.Key {
         get { loadKey(forKey: Key.hotkey, default: .rightOption) }
         set { defaults.set(newValue.rawValue, forKey: Key.hotkey) }
+    }
+
+    /// Double-tap the dictation shortcut to keep recording hands-free until
+    /// tapped again (or cancelled with Escape).
+    static var handsFreeDoubleTap: Bool {
+        get { loadBool(from: defaults, key: Key.handsFreeDoubleTap, default: true) }
+        set { defaults.set(newValue, forKey: Key.handsFreeDoubleTap) }
     }
 
     static var whisperModel: String {
