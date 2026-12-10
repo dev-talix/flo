@@ -344,12 +344,27 @@ enum TextInjector {
 
     /// AX application identity includes the process. Element and window identity
     /// distinguish fields and windows within that process; the range also guards a cursor.
-    struct CommandTarget {
+    struct CommandTarget: Equatable {
         let application: AXUIElement
         let element: AXUIElement
         let window: AXUIElement?
         let selection: String?
         let range: CFRange
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            let sameWindow: Bool
+            switch (lhs.window, rhs.window) {
+            case (nil, nil): sameWindow = true
+            case (.some(let a), .some(let b)): sameWindow = CFEqual(a, b)
+            default: sameWindow = false
+            }
+            return CFEqual(lhs.application, rhs.application)
+                && CFEqual(lhs.element, rhs.element)
+                && sameWindow
+                && lhs.range.location == rhs.range.location
+                && lhs.range.length == rhs.range.length
+                && lhs.selection == rhs.selection
+        }
     }
 
     private static func selectedRange(
@@ -428,16 +443,7 @@ enum TextInjector {
             isSecureInputEnabled: isSecureInputEnabled,
             focusedApplication: focusedApplication, readAttribute: readAttribute
         ) else { return false }
-        let sameWindow: Bool
-        switch (target.window, current.window) {
-        case (nil, nil): sameWindow = true
-        case (.some(let original), .some(let focused)): sameWindow = CFEqual(original, focused)
-        default: sameWindow = false
-        }
-        return CFEqual(target.application, current.application)
-            && CFEqual(target.element, current.element) && sameWindow
-            && target.range.location == current.range.location && target.range.length == current.range.length
-            && target.selection == current.selection
+        return target == current
     }
 
     // MARK: - Synthesized events

@@ -118,15 +118,12 @@ final class DictationDiagnosticStore: @unchecked Sendable {
             self.performWrite {
                 try self.pruneNow()
                 let fm = FileManager.default
-                try fm.createDirectory(at: self.root, withIntermediateDirectories: true,
-                                       attributes: [.posixPermissions: 0o700])
+                try PrivateStorage.createPrivateDirectory(at: self.root)
                 try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.root.path)
                 let directory = self.directory(metadata.traceID)
                 try fm.createDirectory(at: directory, withIntermediateDirectories: false,
                                        attributes: [.posixPermissions: 0o700])
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                encoder.dateEncodingStrategy = .iso8601
+                let encoder = PrivateStorage.iso8601Encoder(formatting: [.prettyPrinted, .sortedKeys])
                 try self.write(encoder.encode(metadata), to: directory.appendingPathComponent("metadata.json"))
                 try self.write(Data((DiagLog.environmentLine() + "\n").utf8),
                                to: directory.appendingPathComponent("environment.txt"))
@@ -138,8 +135,8 @@ final class DictationDiagnosticStore: @unchecked Sendable {
     }
 
     func startMaintenance() {
-        queue.async {
-            guard self.timer == nil else { return }
+        queue.async { [weak self] in
+            guard let self, self.timer == nil else { return }
             self.performWrite { try self.pruneNow() }
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now() + 3600, repeating: 3600)
@@ -185,18 +182,13 @@ final class DictationDiagnosticStore: @unchecked Sendable {
             self.performWrite {
                 try self.ensureAccounting()
                 guard FileManager.default.fileExists(atPath: self.directory(id).path) else { return }
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                var data = try encoder.encode(event)
+                var data = try PrivateStorage.iso8601Encoder().encode(event)
                 data.append(0x0a)
                 let url = self.directory(id).appendingPathComponent(filename)
                 if !FileManager.default.fileExists(atPath: url.path) {
                     try self.write(data, to: url)
                 } else {
-                    let handle = try FileHandle(forWritingTo: url)
-                    defer { try? handle.close() }
-                    try handle.seekToEnd()
-                    try handle.write(contentsOf: data)
+                    try PrivateStorage.append(data, to: url)
                 }
                 try self.accountFile(url, id: id)
                 try self.enforceRetention()
@@ -228,13 +220,9 @@ final class DictationDiagnosticStore: @unchecked Sendable {
     }
 
     private func managedDirectories() throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]).filter {
-                guard UUID(uuidString: $0.lastPathComponent) != nil else { return false }
-                let values = try $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                return values.isDirectory == true && values.isSymbolicLink != true
-            }
+        try PrivateStorage.nonSymlinkContents(of: root, keys: [.isDirectoryKey]) { url, values in
+            UUID(uuidString: url.lastPathComponent) != nil && values.isDirectory == true
+        }
     }
 
     private func ensureAccounting() throws {

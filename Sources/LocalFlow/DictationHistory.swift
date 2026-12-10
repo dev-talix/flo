@@ -98,23 +98,15 @@ final class DictationHistoryWriter {
         do {
             if !fm.fileExists(atPath: folder.path) {
                 // Owner-only: a dictation log is as private as the dictations.
-                try fm.createDirectory(
-                    at: folder,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
+                try PrivateStorage.createPrivateDirectory(at: folder)
             }
             guard fm.fileExists(atPath: file.path) else {
                 let header = "# Dictations \(DictationHistory.dayFormatter.string(from: date))\n\n"
-                try (header + entry).write(to: file, atomically: true, encoding: .utf8)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                try PrivateStorage.writePrivateAtomically(Data((header + entry).utf8), to: file)
                 return
             }
             // Append without reading the whole day back into memory.
-            let handle = try FileHandle(forWritingTo: file)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(entry.utf8))
+            try PrivateStorage.append(Data(entry.utf8), to: file)
         } catch {
             DiagLog.log("could not write dictation history: %@", error.localizedDescription)
         }

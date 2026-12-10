@@ -80,8 +80,7 @@ struct DiagnosticsSnapshot: Sendable {
     var hasOlderTraces = false
 
     static func parse(_ text: String) -> Self {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        let decoder = PrivateStorage.iso8601Decoder()
         var result = Self()
         var grouped: [UUID: [DictationTrace.Event]] = [:]
         var environments: [UUID: [String: String]] = [:]

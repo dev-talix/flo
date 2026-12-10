@@ -91,8 +91,7 @@ final class AudioRecorder {
         var index = 0
         while index + frame <= samples.count {
             let mean = meanSquare(samples, index, frame)
-            // 10·log10(mean square) == 20·log10(rms)
-            if mean > 0, Float(10 * log10(mean)) > floorDBFS {
+            if isVoicedFrame(meanSquare: mean, floorDBFS: floorDBFS) {
                 voicedFrames += 1
                 voicedMeanSquares += mean
             }
@@ -119,8 +118,7 @@ final class AudioRecorder {
         var index = 0
         var frameIndex = 0
         while index + frame <= samples.count {
-            let mean = meanSquare(samples, index, frame)
-            if mean > 0, Float(10 * log10(mean)) > floorDBFS {
+            if isVoicedFrame(meanSquare: meanSquare(samples, index, frame), floorDBFS: floorDBFS) {
                 if firstVoiced < 0 { firstVoiced = frameIndex }
                 lastVoiced = frameIndex
             }
@@ -157,8 +155,7 @@ final class AudioRecorder {
         var latestCut: Int?
         var index = firstFrame
         while index + frame <= lastFrameEnd {
-            let mean = meanSquare(samples, index, frame)
-            let isQuiet = mean == 0 || Float(10 * log10(mean)) <= floorDBFS
+            let isQuiet = !isVoicedFrame(meanSquare: meanSquare(samples, index, frame), floorDBFS: floorDBFS)
             if isQuiet {
                 if quietStart == nil { quietStart = index }
                 quietFrames += 1
@@ -188,8 +185,7 @@ final class AudioRecorder {
         var quietStart: Int?
         var index = 0
         while index + frame <= samples.count {
-            let mean = meanSquare(samples, index, frame)
-            let isQuiet = mean == 0 || Float(10 * log10(mean)) <= floorDBFS
+            let isQuiet = !isVoicedFrame(meanSquare: meanSquare(samples, index, frame), floorDBFS: floorDBFS)
             if isQuiet {
                 if quietStart == nil { quietStart = index }
             } else if let start = quietStart {
@@ -204,6 +200,11 @@ final class AudioRecorder {
             return Double(index - quietStart) / sampleRate
         }
         return 0
+    }
+
+    // 10·log10(mean square) == 20·log10(rms)
+    private static func isVoicedFrame(meanSquare: Double, floorDBFS: Float) -> Bool {
+        meanSquare > 0 && Float(10 * log10(meanSquare)) > floorDBFS
     }
 
     private static func meanSquare(_ samples: [Float], _ start: Int, _ count: Int) -> Double {
@@ -518,22 +519,28 @@ final class AudioRecorder {
             self.tearDownSession()
             guard warmWanted else { return }
 
-            do {
-                // Prewarming must target the requested route. Falling back
-                // here would keep the wrong microphone warm and force another
-                // rebuild on the first press anyway.
-                try self.beginCapture(pinning: uid, fallbackToDefaultIfUnavailable: false)
-                DiagLog.log("prewarming selected microphone (%@)", self.sessionDeviceUID ?? "system default")
-                self.scheduleWarmTeardown()
-            } catch {
-                // A device can still be enumerating immediately after it is
-                // selected. Leave the recorder cold; start() retains its retry
-                // and built-in fallback behavior when the user actually holds
-                // the hotkey.
-                self.tearDownSession()
-                DiagLog.log("selected microphone could not be prewarmed (%@) — will retry on first press",
-                      error.localizedDescription)
+            // Prewarming must target the requested route. Falling back here
+            // would keep the wrong microphone warm and force another rebuild.
+            self.prewarmSession(
+                pinning: uid,
+                successLog: "prewarming selected microphone (%@)",
+                failureLog: "selected microphone could not be prewarmed (%@) — will retry on first press"
+            )
+        }
+    }
+
+    private func prewarmSession(pinning uid: String?, successLog: String?, failureLog: String) {
+        do {
+            try beginCapture(pinning: uid, fallbackToDefaultIfUnavailable: false)
+            if let successLog {
+                DiagLog.log(successLog, sessionDeviceUID ?? "system default")
             }
+            scheduleWarmTeardown()
+        } catch {
+            // A device can still be enumerating; the next press retries with
+            // the full fallback chain.
+            tearDownSession()
+            DiagLog.log(failureLog, error.localizedDescription)
         }
     }
 
@@ -621,16 +628,11 @@ final class AudioRecorder {
             self.warmTeardown?.cancel()
             self.warmTeardown = nil
             self.tearDownSession()
-            do {
-                try self.beginCapture(pinning: wanted, fallbackToDefaultIfUnavailable: false)
-                self.scheduleWarmTeardown()
-            } catch {
-                // The new device may still be enumerating; the next press
-                // retries with the full fallback chain.
-                self.tearDownSession()
-                DiagLog.log("could not prewarm the new route (%@), next press will retry",
-                      error.localizedDescription)
-            }
+            self.prewarmSession(
+                pinning: wanted,
+                successLog: nil,
+                failureLog: "could not prewarm the new route (%@), next press will retry"
+            )
         }
     }
 

@@ -32,117 +32,26 @@ final class SettingsModel: ObservableObject {
     private let historyWriter: DictationHistoryWriter
     private var isSynchronizingApplicationValues = false
 
-    @Published var theme: HudTheme = HudTheme.current {
-        didSet {
-            guard oldValue != theme, !isSynchronizingApplicationValues else { return }
-            apply(.theme(theme))
-        }
-    }
-
-    @Published var hotkey: HotkeyManager.Key = Settings.hotkey {
-        didSet {
-            guard oldValue != hotkey, !isSynchronizingApplicationValues else { return }
-            apply(.hotkey(hotkey))
-        }
-    }
-
-    @Published var whisperModel: String = Settings.whisperModel {
-        didSet {
-            guard oldValue != whisperModel, !isSynchronizingApplicationValues else { return }
-            apply(.whisperModel(whisperModel))
-        }
-    }
-
-    @Published var micUID: String? = Settings.inputDeviceUID {
-        didSet {
-            guard oldValue != micUID, !isSynchronizingApplicationValues else { return }
-            apply(.microphone(micUID))
-        }
-    }
-
-    @Published var cleanupEnabled: Bool = Settings.cleanupEnabled {
-        didSet {
-            guard oldValue != cleanupEnabled, !isSynchronizingApplicationValues else { return }
-            apply(.cleanupEnabled(cleanupEnabled))
-        }
-    }
-
-    @Published var literalFormatting: Bool = Settings.literalFormatting {
-        didSet {
-            guard oldValue != literalFormatting, !isSynchronizingApplicationValues else { return }
-            apply(.literalFormatting(literalFormatting))
-        }
-    }
-
-    @Published var ollamaModel: String = Settings.ollamaModel {
-        didSet {
-            guard oldValue != ollamaModel, !isSynchronizingApplicationValues else { return }
-            apply(.ollamaModel(ollamaModel))
-        }
-    }
-
-    @Published var soundCues: Bool = Settings.soundCues {
-        didSet {
-            guard oldValue != soundCues, !isSynchronizingApplicationValues else { return }
-            apply(.soundCues(soundCues))
-        }
-    }
-
-    @Published var saveHistory: Bool = Settings.saveHistory {
-        didSet {
-            guard oldValue != saveHistory, !isSynchronizingApplicationValues else { return }
-            apply(.saveHistory(saveHistory))
-        }
-    }
-
-    @Published var saveDiagnosticRecordings: Bool = Settings.saveDiagnosticRecordings {
-        didSet {
-            guard oldValue != saveDiagnosticRecordings, !isSynchronizingApplicationValues else { return }
-            apply(.saveDiagnosticRecordings(saveDiagnosticRecordings))
-        }
-    }
-
-    @Published var savePersonalVoice: Bool = Settings.savePersonalVoice {
-        didSet {
-            guard oldValue != savePersonalVoice, !isSynchronizingApplicationValues else { return }
-            apply(.savePersonalVoice(savePersonalVoice))
-        }
-    }
-
-    @Published var automaticUpdates: Bool = Settings.automaticUpdates {
-        didSet {
-            guard oldValue != automaticUpdates, !isSynchronizingApplicationValues else { return }
-            apply(.automaticUpdates(automaticUpdates))
-        }
-    }
-
-    @Published var commandModeEnabled: Bool = Settings.commandModeEnabled {
-        didSet {
-            guard oldValue != commandModeEnabled, !isSynchronizingApplicationValues else { return }
-            apply(.commandModeEnabled(commandModeEnabled))
-        }
-    }
-
-    @Published var commandHotkey: HotkeyManager.Key = Settings.commandHotkey {
-        didSet {
-            guard oldValue != commandHotkey, !isSynchronizingApplicationValues else { return }
-            apply(.commandHotkey(commandHotkey))
-        }
-    }
-
-    @Published var ollamaCommandModel: String = Settings.ollamaCommandModel {
-        didSet {
-            guard oldValue != ollamaCommandModel, !isSynchronizingApplicationValues else { return }
-            apply(.ollamaCommandModel(ollamaCommandModel))
-        }
-    }
-
-    @Published var commandReasoning: ReasoningLevel = Settings.commandReasoning {
-        didSet {
-            guard oldValue != commandReasoning, !isSynchronizingApplicationValues else { return }
-            apply(.commandReasoning(commandReasoning))
-        }
-    }
+    @Published var theme: HudTheme = .classic { didSet { forward(oldValue != theme, .theme(theme)) } }
+    @Published var hotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != hotkey, .hotkey(hotkey)) } }
+    @Published var whisperModel: String = Settings.defaultWhisperModel { didSet { forward(oldValue != whisperModel, .whisperModel(whisperModel)) } }
+    @Published var micUID: String? = nil { didSet { forward(oldValue != micUID, .microphone(micUID)) } }
+    @Published var cleanupEnabled = false { didSet { forward(oldValue != cleanupEnabled, .cleanupEnabled(cleanupEnabled)) } }
+    @Published var literalFormatting = false { didSet { forward(oldValue != literalFormatting, .literalFormatting(literalFormatting)) } }
+    @Published var ollamaModel = "s1-mini" { didSet { forward(oldValue != ollamaModel, .ollamaModel(ollamaModel)) } }
+    @Published var soundCues = true { didSet { forward(oldValue != soundCues, .soundCues(soundCues)) } }
+    @Published var saveHistory = true { didSet { forward(oldValue != saveHistory, .saveHistory(saveHistory)) } }
+    @Published var saveDiagnosticRecordings = false { didSet { forward(oldValue != saveDiagnosticRecordings, .saveDiagnosticRecordings(saveDiagnosticRecordings)) } }
+    @Published var savePersonalVoice = false { didSet { forward(oldValue != savePersonalVoice, .savePersonalVoice(savePersonalVoice)) } }
+    @Published var automaticUpdates = true { didSet { forward(oldValue != automaticUpdates, .automaticUpdates(automaticUpdates)) } }
+    @Published var commandModeEnabled = true { didSet { forward(oldValue != commandModeEnabled, .commandModeEnabled(commandModeEnabled)) } }
+    @Published var commandHotkey: HotkeyManager.Key = .rightOption { didSet { forward(oldValue != commandHotkey, .commandHotkey(commandHotkey)) } }
+    @Published var ollamaCommandModel = "gemma3:4b" { didSet { forward(oldValue != ollamaCommandModel, .ollamaCommandModel(ollamaCommandModel)) } }
+    @Published var commandReasoning: ReasoningLevel = .off { didSet { forward(oldValue != commandReasoning, .commandReasoning(commandReasoning)) } }
+    @Published var customVocabulary = "" { didSet { forward(oldValue != customVocabulary, .customVocabulary(customVocabulary)) } }
+    @Published var keepMicWarm = true { didSet { forward(oldValue != keepMicWarm, .keepMicWarm(keepMicWarm)) } }
+    @Published var liveTranscript = true { didSet { forward(oldValue != liveTranscript, .liveTranscript(liveTranscript)) } }
+    @Published var startAtLogin = false { didSet { forward(oldValue != startAtLogin, .startAtLogin(startAtLogin)) } }
 
     @Published var snippets: [SnippetPair] = Settings.snippets.map {
         SnippetPair(trigger: $0.trigger, expansion: $0.expansion)
@@ -164,22 +73,11 @@ final class SettingsModel: ObservableObject {
         snippets.removeAll { $0.id == id }
     }
 
-    @Published var customVocabulary: String = Settings.customVocabulary {
+    @Published var corrections: [CorrectionPair] = [] {
         didSet {
-            guard oldValue != customVocabulary, !isSynchronizingApplicationValues else { return }
-            apply(.customVocabulary(customVocabulary))
-        }
-    }
-
-    @Published var corrections: [CorrectionPair] = Settings.corrections.map {
-        CorrectionPair(wrong: $0.wrong, right: $0.right)
-    } {
-        didSet {
-            guard oldValue != corrections, !isSynchronizingApplicationValues else { return }
-            apply(
-                .corrections(corrections.map {
-                    SettingsApplication.Correction(wrong: $0.wrong, right: $0.right)
-                })
+            forward(
+                oldValue != corrections,
+                .corrections(corrections.map { SettingsApplication.Correction(wrong: $0.wrong, right: $0.right) })
             )
         }
     }
@@ -201,25 +99,9 @@ final class SettingsModel: ObservableObject {
         corrections.removeAll { $0.id == id }
     }
 
-    @Published var keepMicWarm: Bool = Settings.keepMicWarm {
-        didSet {
-            guard oldValue != keepMicWarm, !isSynchronizingApplicationValues else { return }
-            apply(.keepMicWarm(keepMicWarm))
-        }
-    }
-
-    @Published var liveTranscript: Bool = Settings.liveTranscript {
-        didSet {
-            guard oldValue != liveTranscript, !isSynchronizingApplicationValues else { return }
-            apply(.liveTranscript(liveTranscript))
-        }
-    }
-
-    @Published var startAtLogin: Bool = false {
-        didSet {
-            guard oldValue != startAtLogin, !isSynchronizingApplicationValues else { return }
-            apply(.startAtLogin(startAtLogin))
-        }
+    private func forward(_ changed: Bool, _ change: @autoclosure () -> SettingsApplication.Change) {
+        guard changed, !isSynchronizingApplicationValues else { return }
+        apply(change())
     }
 
     @Published var ollamaReachable = true
@@ -271,32 +153,29 @@ final class SettingsModel: ObservableObject {
 
     private func synchronizeApplicationValues() {
         isSynchronizingApplicationValues = true
-        hotkey = settingsApplication.values.hotkey
-        whisperModel = settingsApplication.values.whisperModel
-        micUID = settingsApplication.values.microphoneUID
-        automaticUpdates = settingsApplication.values.automaticUpdates
-        startAtLogin = settingsApplication.values.startAtLogin
-        commandHotkey = settingsApplication.values.commandHotkey
-        keepMicWarm = settingsApplication.values.keepMicWarm
-        liveTranscript = settingsApplication.values.liveTranscript
-        cleanupEnabled = settingsApplication.values.cleanupEnabled
-        literalFormatting = settingsApplication.values.literalFormatting
-        commandModeEnabled = settingsApplication.values.commandModeEnabled
-        theme = settingsApplication.values.theme
-        soundCues = settingsApplication.values.soundCues
-        customVocabulary = settingsApplication.values.customVocabulary
-        ollamaModel = settingsApplication.values.ollamaModel
-        ollamaCommandModel = settingsApplication.values.ollamaCommandModel
-        commandReasoning = settingsApplication.values.commandReasoning
-        saveHistory = settingsApplication.values.saveHistory
-        saveDiagnosticRecordings = settingsApplication.values.saveDiagnosticRecordings
-        savePersonalVoice = settingsApplication.values.savePersonalVoice
-        let applicationCorrections = settingsApplication.values.corrections
-        if corrections.map({ SettingsApplication.Correction(wrong: $0.wrong, right: $0.right) })
-            != applicationCorrections {
-            corrections = applicationCorrections.map {
-                CorrectionPair(wrong: $0.wrong, right: $0.right)
-            }
+        let v = settingsApplication.values
+        hotkey = v.hotkey
+        whisperModel = v.whisperModel
+        micUID = v.microphoneUID
+        automaticUpdates = v.automaticUpdates
+        startAtLogin = v.startAtLogin
+        commandHotkey = v.commandHotkey
+        keepMicWarm = v.keepMicWarm
+        liveTranscript = v.liveTranscript
+        cleanupEnabled = v.cleanupEnabled
+        literalFormatting = v.literalFormatting
+        commandModeEnabled = v.commandModeEnabled
+        theme = v.theme
+        soundCues = v.soundCues
+        customVocabulary = v.customVocabulary
+        ollamaModel = v.ollamaModel
+        ollamaCommandModel = v.ollamaCommandModel
+        commandReasoning = v.commandReasoning
+        saveHistory = v.saveHistory
+        saveDiagnosticRecordings = v.saveDiagnosticRecordings
+        savePersonalVoice = v.savePersonalVoice
+        if corrections.map({ SettingsApplication.Correction(wrong: $0.wrong, right: $0.right) }) != v.corrections {
+            corrections = v.corrections.map { CorrectionPair(wrong: $0.wrong, right: $0.right) }
         }
         isSynchronizingApplicationValues = false
     }
@@ -633,9 +512,7 @@ struct SettingsView: View {
                 if !UpdateController.isSupported {
                     Text("Unavailable in this local build. Rebuild Flo Local to test changes; the production app receives published updates.")
                 } else {
-                    Text("Checks once a day and installs the next time you quit. Updates are signed, and one that fails verification is discarded rather than installed. \u{201C}Check for Updates\u{2026}\u{201D} in the menubar looks right now.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    captionFooter("Checks once a day and installs the next time you quit. Updates are signed, and one that fails verification is discarded rather than installed. \u{201C}Check for Updates\u{2026}\u{201D} in the menubar looks right now.")
                 }
             }
             Section {
@@ -699,17 +576,13 @@ struct SettingsView: View {
                 Toggle("Sound cues", isOn: $model.soundCues)
                 Toggle("Show live transcript in the HUD", isOn: $model.liveTranscript)
             } footer: {
-                Text("Holds the mic open for 2 minutes after each dictation so the next press is live instantly. While warm, the mic-in-use indicator stays on and Bluetooth headphones stay in call-quality audio.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Holds the mic open for 2 minutes after each dictation so the next press is live instantly. While warm, the mic-in-use indicator stays on and Bluetooth headphones stay in call-quality audio.")
             }
 
             Section {
                 Toggle("Literal formatting", isOn: $model.literalFormatting)
             } footer: {
-                Text("Keep phrases like 'bullet point', 'new line', and 'thumbs up emoji' as words. Also disables automatic numbered lists. Corrections and optional model cleanup still apply to prose. Snippets always insert verbatim.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Keep phrases like 'bullet point', 'new line', and 'thumbs up emoji' as words. Also disables automatic numbered lists. Corrections and optional model cleanup still apply to prose. Snippets always insert verbatim.")
             }
 
             Section {
@@ -717,9 +590,7 @@ struct SettingsView: View {
             } header: {
                 Text("Listening theme")
             } footer: {
-                Text("Shown while you hold the dictation key. Picking one plays a short preview on screen.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Shown while you hold the dictation key. Picking one plays a short preview on screen.")
             }
         }
         .formStyle(.grouped)
@@ -732,24 +603,14 @@ struct SettingsView: View {
                     Text("Fast").tag(false)
                     Text("Polished").tag(true)
                 }
-                Text(cleanupLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter(cleanupLabel)
                 if model.cleanupEnabled && !AppleIntelligenceCleaner.isAvailable && !model.ollamaReachable {
-                    Label {
-                        Text("Ollama isn't running — raw transcripts will be pasted until it's back.")
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    warningBanner("Ollama isn't running — raw transcripts will be pasted until it's back.")
                 }
             } header: {
                 Text("Transcript cleanup")
             } footer: {
-                Text("Fast skips model cleanup. Polished cleans up the recognized text. Both apply corrections and snippets. Voice formatting follows the Literal formatting setting. Slow cleanup falls back to the recognized text.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Fast skips model cleanup. Polished cleans up the recognized text. Both apply corrections and snippets. Voice formatting follows the Literal formatting setting. Slow cleanup falls back to the recognized text.")
             }
 
             Section {
@@ -757,9 +618,7 @@ struct SettingsView: View {
             } header: {
                 Text("Ollama")
             } footer: {
-                Text("s1-mini is a small model built specifically for cleaning up dictation. Any other model works as a general cleaner.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("s1-mini is a small model built specifically for cleaning up dictation. Any other model works as a general cleaner.")
             }
         }
         .formStyle(.grouped)
@@ -797,28 +656,14 @@ struct SettingsView: View {
                 .disabled(!model.commandModeEnabled)
 
                 if model.commandModeEnabled, model.commandHotkey == model.hotkey {
-                    Label {
-                        Text("This is the same key as dictation. Pick a different one for command mode.")
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    warningBanner("This is the same key as dictation. Pick a different one for command mode.")
                 } else if model.commandModeEnabled, !CommandMode.isAvailable {
-                    Label {
-                        Text("Command mode needs Apple Intelligence (System Settings) or a running Ollama server.")
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    warningBanner("Command mode needs Apple Intelligence (System Settings) or a running Ollama server.")
                 }
             } header: {
                 Text("Command mode")
             } footer: {
-                Text("Select text, hold the key and say what to do with it (\u{201C}make this shorter\u{201D}, \u{201C}turn this into bullets\u{201D}) and it's rewritten in place. With nothing selected, what you ask for is written at the cursor. Runs on-device.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Select text, hold the key and say what to do with it (\u{201C}make this shorter\u{201D}, \u{201C}turn this into bullets\u{201D}) and it's rewritten in place. With nothing selected, what you ask for is written at the cursor. Runs on-device.")
             }
 
             Section {
@@ -831,9 +676,7 @@ struct SettingsView: View {
             } header: {
                 Text("Ollama")
             } footer: {
-                Text("Reasoning effort only affects models with a thinking mode. qwen3 toggles it, gpt-oss takes a level, and the default gemma3:4b ignores it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Reasoning effort only affects models with a thinking mode. qwen3 toggles it, gpt-oss takes a level, and the default gemma3:4b ignores it.")
             }
         }
         .formStyle(.grouped)
@@ -843,23 +686,13 @@ struct SettingsView: View {
         Form {
             Section {
                 ForEach(model.snippets) { snippet in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("“\(snippet.trigger)”")
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "arrow.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(snippet.expansion)
-                            .lineLimit(3)
-                        Spacer()
-                        Button {
-                            model.removeSnippet(snippet.id)
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Remove this snippet")
-                    }
+                    ruleRow(
+                        left: snippet.trigger,
+                        right: snippet.expansion,
+                        rightLineLimit: 3,
+                        alignment: .firstTextBaseline,
+                        removeHelp: "Remove this snippet"
+                    ) { model.removeSnippet(snippet.id) }
                 }
                 NewSnippetForm(trigger: $newSnippetTrigger, expansion: $newSnippetExpansion) {
                     model.addSnippet(trigger: newSnippetTrigger, expansion: newSnippetExpansion)
@@ -869,9 +702,7 @@ struct SettingsView: View {
             } header: {
                 Text("Snippets")
             } footer: {
-                Text("The spoken phrase must match your words; capitalization is ignored. Its saved text is inserted exactly, even with Literal formatting on.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("The spoken phrase must match your words; capitalization is ignored. Its saved text is inserted exactly, even with Literal formatting on.")
             }
 
             Section {
@@ -880,29 +711,18 @@ struct SettingsView: View {
             } header: {
                 Text("Custom vocabulary")
             } footer: {
-                Text("Comma-separated terms that keep getting misheard (people, projects, jargon). Whisper is biased toward them on every dictation. Parakeet fixes near misses such as \"Terrion\" for \"Tarion\" and downloads a 98 MB helper model the first time. Keep it short, a couple dozen terms at most; heavy bias can backfire.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Comma-separated terms that keep getting misheard (people, projects, jargon). Whisper is biased toward them on every dictation. Parakeet fixes near misses such as \"Terrion\" for \"Tarion\" and downloads a 98 MB helper model the first time. Keep it short, a couple dozen terms at most; heavy bias can backfire.")
             }
 
             Section {
                 ForEach(model.corrections) { pair in
-                    HStack(spacing: 8) {
-                        Text("“\(pair.wrong)”")
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "arrow.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(pair.right)
-                        Spacer()
-                        Button {
-                            model.removeCorrection(pair.id)
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Remove this correction")
-                    }
+                    ruleRow(
+                        left: pair.wrong,
+                        right: pair.right,
+                        rightLineLimit: nil,
+                        alignment: .center,
+                        removeHelp: "Remove this correction"
+                    ) { model.removeCorrection(pair.id) }
                 }
                 HStack(spacing: 8) {
                     TextField("Whisper wrote…", text: $newCorrectionWrong)
@@ -923,9 +743,7 @@ struct SettingsView: View {
             } header: {
                 Text("Corrections")
             } footer: {
-                Text("When a dictation comes out wrong, teach the fix here. It's applied to every future transcript, and the corrected word also joins the recognition vocabulary so Whisper starts hearing it right.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("When a dictation comes out wrong, teach the fix here. It's applied to every future transcript, and the corrected word also joins the recognition vocabulary so Whisper starts hearing it right.")
             }
         }
         .formStyle(.grouped)
@@ -964,21 +782,14 @@ struct SettingsView: View {
             } header: {
                 Text("Recent dictations")
             } footer: {
-                Text("The last five this session. The full history lives in the daily log below.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("The last five this session. The full history lives in the daily log below.")
             }
 
             Section {
                 Toggle("Save every dictation to a daily log", isOn: $model.saveHistory)
                 HStack {
                     Button("Open history folder") {
-                        try? FileManager.default.createDirectory(
-                            at: DictationHistory.folder,
-                            withIntermediateDirectories: true,
-                            attributes: [.posixPermissions: 0o700]
-                        )
-                        NSWorkspace.shared.open(DictationHistory.folder)
+                        _ = try? PrivateStorage.openPrivateFolder(DictationHistory.folder)
                     }
                     Spacer()
                     Button("Delete all history…", role: .destructive) {
@@ -989,9 +800,7 @@ struct SettingsView: View {
             } header: {
                 Text("History")
             } footer: {
-                Text("One Markdown file per day in Application Support, on this Mac only (not iCloud-synced). Nothing is deleted automatically.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("One Markdown file per day in Application Support, on this Mac only (not iCloud-synced). Nothing is deleted automatically.")
             }
             .confirmationDialog(
                 "Delete all saved dictations?",
@@ -1014,12 +823,7 @@ struct SettingsView: View {
                 HStack {
                     Button("Open diagnostic folder") {
                         do {
-                            try FileManager.default.createDirectory(
-                                at: DictationDiagnosticStore.folder,
-                                withIntermediateDirectories: true,
-                                attributes: [.posixPermissions: 0o700]
-                            )
-                            diagnosticFileError = NSWorkspace.shared.open(DictationDiagnosticStore.folder)
+                            diagnosticFileError = try PrivateStorage.openPrivateFolder(DictationDiagnosticStore.folder)
                                 ? nil : "Couldn't open the diagnostic folder."
                         } catch {
                             diagnosticFileError = "Couldn't open the diagnostic folder: \(error.localizedDescription)"
@@ -1039,9 +843,7 @@ struct SettingsView: View {
             } header: {
                 Text("Diagnostic recordings")
             } footer: {
-                Text("Saves recordings and transcript stages on this Mac, keeping 7 days within a 1 GB limit. Cleanup runs at launch, on saves, and hourly while Flo is open. Files may contain sensitive speech. Turning this off stops saving new recordings; Delete all diagnostics removes saved files now.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                captionFooter("Saves recordings and transcript stages on this Mac, keeping 7 days within a 1 GB limit. Cleanup runs at launch, on saves, and hourly while Flo is open. Files may contain sensitive speech. Turning this off stops saving new recordings; Delete all diagnostics removes saved files now.")
             }
             .confirmationDialog(
                 "Delete all diagnostic recordings and transcripts?",
@@ -1066,11 +868,49 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             if DictationDiagnosticStore.shared.hasWriteFailure {
-                diagnosticFileError = "Could not save diagnostics. The archive may be incomplete. Check available disk space."
+                diagnosticFileError = Self.diagnosticSaveFailedMessage
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: DictationDiagnosticStore.writeFailedNotification)) { _ in
-            diagnosticFileError = "Could not save diagnostics. The archive may be incomplete. Check available disk space."
+            diagnosticFileError = Self.diagnosticSaveFailedMessage
+        }
+    }
+
+    private static let diagnosticSaveFailedMessage =
+        "Could not save diagnostics. The archive may be incomplete. Check available disk space."
+
+    private func captionFooter(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func warningBanner(_ text: String) -> some View {
+        Label { Text(text) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+            .font(.caption)
+            .foregroundStyle(.orange)
+    }
+
+    private func ruleRow(
+        left: String,
+        right: String,
+        rightLineLimit: Int?,
+        alignment: VerticalAlignment,
+        removeHelp: String,
+        onRemove: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: alignment, spacing: 8) {
+            Text("“\(left)”")
+                .foregroundStyle(.secondary)
+            Image(systemName: "arrow.right")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(right)
+                .lineLimit(rightLineLimit)
+            Spacer()
+            Button(action: onRemove) { Image(systemName: "trash") }
+                .buttonStyle(.borderless)
+                .help(removeHelp)
         }
     }
 

@@ -6,11 +6,7 @@ enum RetainedAudioFile {
         defer { try? FileManager.default.removeItem(at: temporary) }
         try writePCM(samples: samples, sampleRate: sampleRate, to: temporary)
         // Publish only after AVAudioFile closes and finalizes the header.
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: url)
-        }
+        try PrivateStorage.publishAtomically(temporary: temporary, to: url)
     }
 
     private static func writePCM(samples: [Float], sampleRate: Double, to url: URL) throws {

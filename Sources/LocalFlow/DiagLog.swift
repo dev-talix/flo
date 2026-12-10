@@ -103,9 +103,7 @@ enum DiagLog {
 
     static func timing(_ event: DictationTrace.Event) {
         queue.async {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
+            let encoder = PrivateStorage.iso8601Encoder(formatting: [.sortedKeys])
             guard let data = try? encoder.encode(event),
                   let json = String(data: data, encoding: .utf8) else { return }
             write("timing " + json)
@@ -156,10 +154,9 @@ enum DiagLog {
 
     private static func write(_ message: String) {
         let line = "\(stamp.string(from: Date())) \(message)\n"
-        if let handle = FileHandle(forWritingAtPath: path) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            try? PrivateStorage.append(Data(line.utf8), to: url)
         } else {
             try? line.write(toFile: path, atomically: true, encoding: .utf8)
         }

@@ -11,90 +11,43 @@ enum HudTheme: String, CaseIterable {
     case constellation, loom, vapor, sonar, shorthand
     case prism, murmuration, filament, bloom, pianola
 
-    static var current: HudTheme {
-        HudTheme(rawValue: Settings.hudTheme) ?? .classic
+    private struct Spec {
+        let label: String
+        let size: NSSize
+        var usesSpectrum = true
+        var isBare = false
+        let makeRenderer: () -> HudRenderer
     }
 
-    var usesSpectrum: Bool {
+    private var spec: Spec {
         switch self {
-        case .classic, .typeset, .mercury: return false
-        default: return true
+        case .classic:       return Spec(label: "Classic Wave", size: NSSize(width: 280, height: 64), usesSpectrum: false, makeRenderer: ClassicRenderer.init)
+        case .typeset:       return Spec(label: "Typeset — molten ink", size: NSSize(width: 340, height: 58), usesSpectrum: false, makeRenderer: TypesetRenderer.init)
+        case .aurora:        return Spec(label: "Aurora — spectrogram", size: NSSize(width: 320, height: 64), makeRenderer: AuroraRenderer.init)
+        case .bolide:        return Spec(label: "Bolide — comet", size: NSSize(width: 430, height: 88), isBare: true, makeRenderer: BolideRenderer.init)
+        case .mercury:       return Spec(label: "Mercury — liquid metal", size: NSSize(width: 300, height: 62), usesSpectrum: false, makeRenderer: MercuryRenderer.init)
+        case .liquidGlass:   return Spec(label: "Liquid Glass — intelligence wave", size: NSSize(width: 324, height: 62), makeRenderer: LiquidGlassRenderer.init)
+        case .ticker:        return Spec(label: "Ticker — chart recorder", size: NSSize(width: 330, height: 58), makeRenderer: TickerRenderer.init)
+        case .constellation: return Spec(label: "Constellation — star chart", size: NSSize(width: 340, height: 64), makeRenderer: ConstellationRenderer.init)
+        case .loom:          return Spec(label: "Loom — woven thread", size: NSSize(width: 320, height: 60), makeRenderer: LoomRenderer.init)
+        case .vapor:         return Spec(label: "Vapor — breath", size: NSSize(width: 410, height: 90), isBare: true, makeRenderer: VaporRenderer.init)
+        case .sonar:         return Spec(label: "Sonar — echo pings", size: NSSize(width: 320, height: 64), makeRenderer: SonarRenderer.init)
+        case .shorthand:     return Spec(label: "Shorthand — pen loops", size: NSSize(width: 340, height: 58), makeRenderer: ShorthandRenderer.init)
+        case .prism:         return Spec(label: "Prism — split light", size: NSSize(width: 330, height: 64), makeRenderer: PrismRenderer.init)
+        case .murmuration:   return Spec(label: "Murmuration — starlings", size: NSSize(width: 430, height: 92), isBare: true, makeRenderer: MurmurationRenderer.init)
+        case .filament:      return Spec(label: "Filament — electric arc", size: NSSize(width: 340, height: 56), makeRenderer: FilamentRenderer.init)
+        case .bloom:         return Spec(label: "Bloom — vine", size: NSSize(width: 340, height: 62), makeRenderer: BloomRenderer.init)
+        case .pianola:       return Spec(label: "Pianola — piano roll", size: NSSize(width: 330, height: 58), makeRenderer: PianolaRenderer.init)
         }
     }
 
-    var label: String {
-        switch self {
-        case .classic: return "Classic Wave"
-        case .typeset: return "Typeset — molten ink"
-        case .aurora: return "Aurora — spectrogram"
-        case .bolide: return "Bolide — comet"
-        case .mercury: return "Mercury — liquid metal"
-        case .liquidGlass: return "Liquid Glass — intelligence wave"
-        case .ticker: return "Ticker — chart recorder"
-        case .constellation: return "Constellation — star chart"
-        case .loom: return "Loom — woven thread"
-        case .vapor: return "Vapor — breath"
-        case .sonar: return "Sonar — echo pings"
-        case .shorthand: return "Shorthand — pen loops"
-        case .prism: return "Prism — split light"
-        case .murmuration: return "Murmuration — starlings"
-        case .filament: return "Filament — electric arc"
-        case .bloom: return "Bloom — vine"
-        case .pianola: return "Pianola — piano roll"
-        }
-    }
-
-    var size: NSSize {
-        switch self {
-        case .classic: return NSSize(width: 280, height: 64)
-        case .typeset: return NSSize(width: 340, height: 58)
-        case .aurora: return NSSize(width: 320, height: 64)
-        case .bolide: return NSSize(width: 430, height: 88)
-        case .mercury: return NSSize(width: 300, height: 62)
-        case .liquidGlass: return NSSize(width: 324, height: 62)
-        case .ticker: return NSSize(width: 330, height: 58)
-        case .constellation: return NSSize(width: 340, height: 64)
-        case .loom: return NSSize(width: 320, height: 60)
-        case .vapor: return NSSize(width: 410, height: 90)
-        case .sonar: return NSSize(width: 320, height: 64)
-        case .shorthand: return NSSize(width: 340, height: 58)
-        case .prism: return NSSize(width: 330, height: 64)
-        case .murmuration: return NSSize(width: 430, height: 92)
-        case .filament: return NSSize(width: 340, height: 56)
-        case .bloom: return NSSize(width: 340, height: 62)
-        case .pianola: return NSSize(width: 330, height: 58)
-        }
-    }
-
+    static var current: HudTheme { HudTheme(rawValue: Settings.hudTheme) ?? .classic }
+    var usesSpectrum: Bool { spec.usesSpectrum }
+    var label: String { spec.label }
+    var size: NSSize { spec.size }
     /// Bare themes draw straight over the desktop with no frosted capsule.
-    var isBare: Bool {
-        switch self {
-        case .bolide, .vapor, .murmuration: return true
-        default: return false
-        }
-    }
-
-    func makeRenderer() -> HudRenderer {
-        switch self {
-        case .classic: return ClassicRenderer()
-        case .typeset: return TypesetRenderer()
-        case .aurora: return AuroraRenderer()
-        case .bolide: return BolideRenderer()
-        case .mercury: return MercuryRenderer()
-        case .liquidGlass: return LiquidGlassRenderer()
-        case .ticker: return TickerRenderer()
-        case .constellation: return ConstellationRenderer()
-        case .loom: return LoomRenderer()
-        case .vapor: return VaporRenderer()
-        case .sonar: return SonarRenderer()
-        case .shorthand: return ShorthandRenderer()
-        case .prism: return PrismRenderer()
-        case .murmuration: return MurmurationRenderer()
-        case .filament: return FilamentRenderer()
-        case .bloom: return BloomRenderer()
-        case .pianola: return PianolaRenderer()
-        }
-    }
+    var isBare: Bool { spec.isBare }
+    func makeRenderer() -> HudRenderer { spec.makeRenderer() }
 }
 
 /// One frame of drawing. The context comes from a flipped NSView, so the
@@ -728,17 +681,7 @@ final class MercuryRenderer: HudRenderer {
 // MARK: - Liquid Glass (Apple Intelligence ribbons held in glass)
 
 final class LiquidGlassRenderer: HudRenderer {
-    private let showsGlow: Bool
-    private let barCount: Int
-
-    init(showsGlow: Bool = true, barCount: Int = 56) {
-        precondition(barCount >= 2)
-        self.showsGlow = showsGlow
-        self.barCount = barCount
-        heights = [CGFloat](repeating: 0, count: Self.layerCount * barCount)
-        velocities = [CGFloat](repeating: 0, count: Self.layerCount * barCount)
-    }
-
+    private static let barCount = 56
     private static let layerCount = 3
     private static let gradientLocations = (0..<8).map { CGFloat($0) / 7 }
     // Per-layer variation: relative amplitude, wave speed, and phase offset,
@@ -748,8 +691,8 @@ final class LiquidGlassRenderer: HudRenderer {
     private static let layerSpeeds: [CGFloat] = [1.0, 1.34, 0.78]
 
     // Half-heights of the symmetric bars, one spring per bar per layer.
-    private var heights: [CGFloat]
-    private var velocities: [CGFloat]
+    private var heights = [CGFloat](repeating: 0, count: layerCount * barCount)
+    private var velocities = [CGFloat](repeating: 0, count: layerCount * barCount)
     private var smoothedBands = [CGFloat](repeating: 0, count: 12)
     private var smoothedLevel: CGFloat = 0
     private var smoothedCentroid: CGFloat = 0.5
@@ -768,8 +711,8 @@ final class LiquidGlassRenderer: HudRenderer {
     private let warmTint = HudColor("#FF6841")
 
     func reset() {
-        heights = [CGFloat](repeating: 0, count: Self.layerCount * barCount)
-        velocities = [CGFloat](repeating: 0, count: Self.layerCount * barCount)
+        heights = [CGFloat](repeating: 0, count: Self.layerCount * Self.barCount)
+        velocities = [CGFloat](repeating: 0, count: Self.layerCount * Self.barCount)
         smoothedBands = [CGFloat](repeating: 0, count: 12)
         smoothedLevel = 0
         smoothedCentroid = 0.5
@@ -816,8 +759,8 @@ final class LiquidGlassRenderer: HudRenderer {
         for layer in 0..<Self.layerCount {
             let layerPhase = CGFloat(layer) * 2.4
             let speed = Self.layerSpeeds[layer]
-            for bar in 0..<barCount {
-                let u = CGFloat(bar) / CGFloat(barCount - 1)
+            for bar in 0..<Self.barCount {
+                let u = CGFloat(bar) / CGFloat(Self.barCount - 1)
                 // Voice shape: the 12 bands spread across the strip.
                 let bandPosition = u * CGFloat(smoothedBands.count - 1)
                 let low = Int(bandPosition)
@@ -841,7 +784,7 @@ final class LiquidGlassRenderer: HudRenderer {
                     * voiceAmp * (0.35 + 0.65 * bandMix)
                 let target = min(maxHalf,
                                  stub + Self.layerScales[layer] * window * (idle + drive * motion))
-                let index = layer * barCount + bar
+                let index = layer * Self.barCount + bar
                 velocities[index] += (target - heights[index]) * 150 * frameTime
                 velocities[index] *= exp(-14 * frameTime)
                 heights[index] += velocities[index] * frameTime
@@ -850,7 +793,7 @@ final class LiquidGlassRenderer: HudRenderer {
 
         let inset = min(bounds.width * 0.08, height * 0.34)
         let width = bounds.width - inset * 2
-        let barWidth = max(1.2, width / CGFloat(barCount) * 0.42)
+        let barWidth = max(1.2, width / CGFloat(Self.barCount) * 0.42)
         let pitchBias = smoothedCentroid - 0.5
 
         // Each layer's gradient starts at a different point in the palette,
@@ -876,10 +819,10 @@ final class LiquidGlassRenderer: HudRenderer {
 
         func layerPath(_ layer: Int) -> CGPath {
             let path = CGMutablePath()
-            for bar in 0..<barCount {
-                let u = CGFloat(bar) / CGFloat(barCount - 1)
+            for bar in 0..<Self.barCount {
+                let u = CGFloat(bar) / CGFloat(Self.barCount - 1)
                 let x = inset + u * width
-                let half = max(stub, heights[layer * barCount + bar])
+                let half = max(stub, heights[layer * Self.barCount + bar])
                 path.move(to: CGPoint(x: x, y: bounds.midY - half))
                 path.addLine(to: CGPoint(x: x, y: bounds.midY + half))
             }
@@ -914,11 +857,9 @@ final class LiquidGlassRenderer: HudRenderer {
             let path = layerPath(layer)
             let layerGradient = gradient(for: layer)
             // Soft halo pass, then the bright bar core.
-            if showsGlow {
-                drawPass(path, gradient: layerGradient,
-                         width: barWidth * 2.8,
-                         alpha: (0.05 + smoothedLevel * 0.05 + kick * 0.03) * presence)
-            }
+            drawPass(path, gradient: layerGradient,
+                     width: barWidth * 2.8,
+                     alpha: (0.05 + smoothedLevel * 0.05 + kick * 0.03) * presence)
             drawPass(path, gradient: layerGradient,
                      width: barWidth,
                      alpha: (0.30 + smoothedLevel * 0.26 + kick * 0.10) * presence)

@@ -297,12 +297,11 @@ final class PersonalVoiceStore: @unchecked Sendable {
     private func directory(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
 
     private func directories(includePending: Bool = false) throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]).filter {
-            let values = try $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let name = $0.lastPathComponent
-            let managed = UUID(uuidString: name) != nil || (includePending && name.hasPrefix(".pending-") && UUID(uuidString: String(name.dropFirst(9))) != nil)
-            return managed && values.isDirectory == true && values.isSymbolicLink != true
+        try PrivateStorage.nonSymlinkContents(of: root, keys: [.isDirectoryKey]) { url, values in
+            let name = url.lastPathComponent
+            let managed = UUID(uuidString: name) != nil
+                || (includePending && name.hasPrefix(".pending-") && UUID(uuidString: String(name.dropFirst(9))) != nil)
+            return managed && values.isDirectory == true
         }
     }
 
@@ -325,36 +324,22 @@ final class PersonalVoiceStore: @unchecked Sendable {
     }
 
     private func createDirectory(_ url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PrivateStorage.createPrivateDirectory(at: url)
         if url.path.hasPrefix(root.path + "/") {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         }
     }
 
     private func write(_ data: Data, to url: URL) throws {
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: url)
-        }
+        try PrivateStorage.writePrivateAtomically(data, to: url)
     }
 
     private func encoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return encoder
+        PrivateStorage.iso8601Encoder(formatting: [.prettyPrinted, .sortedKeys])
     }
 
     private func decoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        PrivateStorage.iso8601Decoder()
     }
 
     private func enqueue(_ operation: @escaping () throws -> Void) {
