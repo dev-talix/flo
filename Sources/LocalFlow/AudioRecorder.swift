@@ -300,7 +300,7 @@ final class AudioRecorder {
     )!
 
     private var session: AudioCaptureSession?
-    private let makeCaptureSession: AudioCaptureSession.Factory
+    private let makeCaptureSession: AudioCaptureSession.GatedFactory
     private let healthPolicy: HealthPolicy
     private let now: () -> TimeInterval
     private let scheduleHealthCheck: ((TimeInterval, @escaping () -> Void) -> Void)?
@@ -335,7 +335,7 @@ final class AudioRecorder {
     private let sampleQueue = DispatchQueue(label: "LocalFlow.AudioSamples", qos: .userInitiated)
 
     init(
-        makeCaptureSession: @escaping AudioCaptureSession.Factory = AudioCaptureSession.microphone,
+        makeCaptureSession: @escaping AudioCaptureSession.GatedFactory = AudioCaptureSession.microphone,
         healthPolicy: HealthPolicy = HealthPolicy(),
         now: @escaping () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
         scheduleHealthCheck: ((TimeInterval, @escaping () -> Void) -> Void)? = nil
@@ -347,6 +347,22 @@ final class AudioRecorder {
         self.healthPolicy = healthPolicy
         self.now = now
         self.scheduleHealthCheck = scheduleHealthCheck
+    }
+
+    convenience init(
+        makeCaptureSession: @escaping AudioCaptureSession.Factory,
+        healthPolicy: HealthPolicy = HealthPolicy(),
+        now: @escaping () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
+        scheduleHealthCheck: ((TimeInterval, @escaping () -> Void) -> Void)? = nil
+    ) {
+        self.init(
+            makeCaptureSession: { uid, fallback, targetFormat, sampleQueue, _, onRaw, onPCM, onFailure in
+                try makeCaptureSession(uid, fallback, targetFormat, sampleQueue, onRaw, onPCM, onFailure)
+            },
+            healthPolicy: healthPolicy,
+            now: now,
+            scheduleHealthCheck: scheduleHealthCheck
+        )
     }
 
     /// Starts capture; `completion` runs on the main queue with nil on
@@ -818,6 +834,7 @@ final class AudioRecorder {
         let startBegan = Date()
         let session = try makeCaptureSession(
             uid, fallbackToDefaultIfUnavailable, Self.targetFormat, sampleQueue,
+            { [weak self] in self?.shouldForwardSamples(from: generation) ?? false },
             { [weak self] raw in self?.appendNative(raw, from: generation) },
             { [weak self] converted in self?.append(converted, from: generation) },
             { [weak self] in self?.handleRuntimeError(from: generation) }
@@ -890,6 +907,14 @@ final class AudioRecorder {
         self.session = nil
         sessionDeviceUID = nil
         session.stop()
+    }
+
+    /// Thread-safe gate queried on `sampleQueue` before copying PCM data or
+    /// invoking `AVAudioConverter`, keeping warm-mic idle buffers free of DSP work.
+    private func shouldForwardSamples(from generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordingActive && generation == captureGeneration && !runtimeFailed
     }
 
     private func appendNative(_ buffer: AVAudioPCMBuffer?, from generation: Int) {
@@ -1056,6 +1081,17 @@ final class AudioCaptureSession {
         _ onFailure: @escaping () -> Void
     ) throws -> AudioCaptureSession
 
+    /// Capture session factory that receives a thread-safe forwarding gate
+    /// checked before copying PCM data or invoking `AVAudioConverter`.
+    typealias GatedFactory = (
+        _ deviceUID: String?, _ fallbackToDefaultIfUnavailable: Bool,
+        _ targetFormat: AVAudioFormat, _ sampleQueue: DispatchQueue,
+        _ shouldForward: @escaping () -> Bool,
+        _ onRaw: @escaping (AVAudioPCMBuffer?) -> Void,
+        _ onPCM: @escaping (AVAudioPCMBuffer?) -> Void,
+        _ onFailure: @escaping () -> Void
+    ) throws -> AudioCaptureSession
+
     let deviceUID: String?
     let microphoneName: String
     private let running: () -> Bool
@@ -1076,6 +1112,7 @@ final class AudioCaptureSession {
     static func microphone(
         deviceUID uid: String?, fallbackToDefaultIfUnavailable: Bool,
         targetFormat: AVAudioFormat, sampleQueue: DispatchQueue,
+        shouldForward: @escaping () -> Bool = { true },
         onRaw: @escaping (AVAudioPCMBuffer?) -> Void,
         onPCM: @escaping (AVAudioPCMBuffer?) -> Void,
         onFailure: @escaping () -> Void
@@ -1097,7 +1134,12 @@ final class AudioCaptureSession {
         guard session.canAddInput(input) else { throw AudioRecorder.RecorderError.noInput }
         session.addInput(input)
         let output = AVCaptureAudioDataOutput()
-        let forwarder = SampleForwarder(targetFormat: targetFormat, onRaw: onRaw, onPCM: onPCM)
+        let forwarder = SampleForwarder(
+            targetFormat: targetFormat,
+            shouldForward: shouldForward,
+            onRaw: onRaw,
+            onPCM: onPCM
+        )
         output.setSampleBufferDelegate(forwarder, queue: sampleQueue)
         guard session.canAddOutput(output) else { throw AudioRecorder.RecorderError.noInput }
         session.addOutput(output)
@@ -1129,19 +1171,26 @@ final class AudioCaptureSession {
 /// Float32 AVAudioPCMBuffers. Owns the converter, rebuilt whenever the
 /// incoming format changes (Bluetooth profile flips mid-recording) — each
 /// buffer self-describes its format, so there is nothing to go stale.
-private final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let targetFormat: AVAudioFormat
+    private let shouldForward: () -> Bool
     private var sourceDescription: AudioStreamBasicDescription?
     private var sourceFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var rawBuffer: AVAudioPCMBuffer?
     private var convertedBuffer: AVAudioPCMBuffer?
+    private var needsConverterReset = false
     private let onPCM: (AVAudioPCMBuffer?) -> Void
     private let onRaw: (AVAudioPCMBuffer?) -> Void
+    private(set) var pcmCopyCount = 0
+    private(set) var convertCallCount = 0
 
-    init(targetFormat: AVAudioFormat, onRaw: @escaping (AVAudioPCMBuffer?) -> Void,
+    init(targetFormat: AVAudioFormat,
+         shouldForward: @escaping () -> Bool = { true },
+         onRaw: @escaping (AVAudioPCMBuffer?) -> Void,
          onPCM: @escaping (AVAudioPCMBuffer?) -> Void) {
         self.targetFormat = targetFormat
+        self.shouldForward = shouldForward
         self.onPCM = onPCM
         self.onRaw = onRaw
     }
@@ -1151,6 +1200,14 @@ private final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBuf
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        process(sampleBuffer)
+    }
+
+    func process(_ sampleBuffer: CMSampleBuffer) {
+        guard shouldForward() else {
+            needsConverterReset = true
+            return
+        }
         guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) else {
             onRaw(nil)
@@ -1170,6 +1227,10 @@ private final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBuf
             self.converter = converter
             rawBuffer = nil
             convertedBuffer = nil
+            needsConverterReset = false
+        } else if needsConverterReset {
+            converter?.reset()
+            needsConverterReset = false
         }
         guard let sourceFormat, let converter else {
             onRaw(nil)
@@ -1192,6 +1253,7 @@ private final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBuf
             raw = buffer
         }
         raw.frameLength = frames
+        pcmCopyCount &+= 1
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer, at: 0, frameCount: Int32(frames), into: raw.mutableAudioBufferList
         ) == noErr else {
@@ -1217,6 +1279,7 @@ private final class SampleForwarder: NSObject, AVCaptureAudioDataOutputSampleBuf
         converted.frameLength = 0
         var consumed = false
         var conversionError: NSError?
+        convertCallCount &+= 1
         let status = converter.convert(to: converted, error: &conversionError) { _, status in
             if consumed {
                 status.pointee = .noDataNow
