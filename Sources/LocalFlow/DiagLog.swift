@@ -39,8 +39,11 @@ enum DiagLog {
     }()
 
     /// Trim on launch so the log can't grow without bound.
-    static func startSession(afterRecovery: () -> Void = {}) {
-        queue.sync {
+    /// Runs asynchronously on `queue` so launch never blocks on multi-MB disk
+    /// recovery while preserving strict serial ordering before every subsequent
+    /// log, timing, read, and export operation.
+    static func startSession(afterRecovery: @escaping @Sendable () -> Void = {}) {
+        queue.async {
             archiveFailed = !startSession(archive: archivesHistory ? .current : nil,
                                           log: fileURL, defaults: .standard, afterRecovery: afterRecovery)
             write("=== LocalFlow session start (pid \(ProcessInfo.processInfo.processIdentifier)) ===")
@@ -56,6 +59,10 @@ enum DiagLog {
                 timer.resume()
             }
         }
+    }
+
+    static func flush() {
+        queue.sync {}
     }
 
     /// Recovery must be attempted before recording expiry, but failure cannot disable expiry.
