@@ -318,10 +318,17 @@ actor Transcriber {
     }
 
     /// Transcribes an audio file (any AVFoundation-readable format).
-    /// Used by the `--transcribe` CLI mode for testing and benchmarking.
-    func transcribe(file path: String) async throws -> String {
+    /// Used by the `--transcribe` CLI mode and the menu bar file transcriber.
+    func transcribe(file path: String, lifetime: TranscriptionLifetime? = nil) async throws -> String {
         guard engine != nil else { throw TranscriberError.notLoaded }
-        return try await transcribe(samples: WhisperEngine.loadSamples(path: path))
+        try Task.checkCancellation()
+        try lifetime?.checkCurrent()
+        let samples = try await Task.detached(priority: .userInitiated) {
+            try WhisperEngine.loadSamples(path: path)
+        }.value
+        try Task.checkCancellation()
+        try lifetime?.checkCurrent()
+        return try await transcribe(samples: samples, lifetime: lifetime)
     }
 
     func transcribe(_ request: DictationTranscriptionRequest) async throws -> String {
