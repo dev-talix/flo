@@ -45,6 +45,7 @@ enum Settings {
         static let verbatimSnippets = "verbatimSnippets"
         static let automaticUpdates = "automaticUpdates"
         static let loginItemSetupDone = "loginItemSetupDone"
+        static let onboardingCompleted = "onboardingCompleted"
         static let hudTheme = "hudTheme"
         static let hudOrigin = "hudOrigin"
         static let settingsWindowOrigin = "settingsWindowOrigin"
@@ -286,6 +287,21 @@ enum Settings {
     static var loginItemSetupDone: Bool {
         get { defaults.bool(forKey: Key.loginItemSetupDone) }
         set { defaults.set(newValue, forKey: Key.loginItemSetupDone) }
+    }
+
+    /// True once the user has completed or skipped first-run onboarding, or
+    /// an already-configured install upgraded from a release before onboarding.
+    static var onboardingCompleted: Bool {
+        get { loadOnboardingCompleted(from: defaults) }
+        set { storeOnboardingCompleted(newValue, in: defaults) }
+    }
+
+    static func loadOnboardingCompleted(from defaults: UserDefaults) -> Bool {
+        loadBool(from: defaults, key: Key.onboardingCompleted, default: false)
+    }
+
+    static func storeOnboardingCompleted(_ completed: Bool, in defaults: UserDefaults) {
+        defaults.set(completed, forKey: Key.onboardingCompleted)
     }
 
     static func loadBool(from defaults: UserDefaults, key: String, default defaultValue: Bool) -> Bool {
