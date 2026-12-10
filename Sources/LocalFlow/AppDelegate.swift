@@ -723,23 +723,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        let trace = recordingIsCommand ? nil : DictationTrace(start: hotkey.callbackUptimeNs)
+        let trace = DictationTrace(start: hotkey.callbackUptimeNs)
         activeDictationTrace = trace
-        trace?.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
+        trace.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
             .keepMicWarm: Settings.keepMicWarm ? 1 : 0
         ], model: Settings.whisperModel)
-        if Settings.cleanupEnabled && !recordingIsCommand {
+        if Settings.cleanupEnabled {
             let model = Settings.ollamaModel
+            let profile = AppStyleProfile.current()
             Task {
                 await DictationTrace.$current.withValue(trace) {
-                    await textModelPolicy.prewarm(model: model)
+                    await textModelPolicy.prewarm(model: model, profile: profile)
                 }
             }
         }
+        guard checkMicrophoneAuthorization(trace: trace) else { return }
+        isRecording = true
+        recordingGeneration += 1
+        let generation = recordingGeneration
+        let recordingID = UUID()
+        beginDictationSession(recordingID: recordingID)
+        // Enqueue hardware startup before doing menu/HUD work on the main
+        // thread. A warm microphone can now begin delivering immediately
+        // while the visual state is updated in parallel. The "speak now"
+        // cue fires on the first sustained audio, not on engine start, and
+        // only for THIS recording's generation.
+        enqueueRecorderStart(
+            recordingID: recordingID,
+            generation: generation,
+            dictationGeneration: activeDictationGeneration,
+            trace: trace,
+            retainNativeAudio: AppIdentity.current.isLocal && Settings.savePersonalVoice
+        )
+        activateRecordingUI(generation: generation)
+    }
+
+    private func checkMicrophoneAuthorization(trace: DictationTrace?) -> Bool {
         // A denied mic yields an engine that happily records silence —
         // every dictation would "succeed" with nothing to show. Fail loudly.
         let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
-        if micAuth == .denied || micAuth == .restricted {
+        guard micAuth != .denied, micAuth != .restricted else {
             trace?.record(.captureFailed)
             activeDictationTrace = nil
             // This early-out was silent in the logs once — presses that
@@ -751,24 +774,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 details: "Enable Flo in System Settings > Privacy & Security > Microphone."
             ))
             scheduleFailureRecovery()
-            return
+            return false
         }
-        isRecording = true
-        recordingGeneration += 1
-        let generation = recordingGeneration
-        let recordingID = UUID()
-        if recordingIsCommand {
-            cancelActiveDictationSession()
-        } else {
-            beginDictationSession(recordingID: recordingID)
-        }
-        // Enqueue hardware startup before doing menu/HUD work on the main
-        // thread. A warm microphone can now begin delivering immediately
-        // while the visual state is updated in parallel. The "speak now"
-        // cue fires on the first sustained audio, not on engine start, and
-        // only for THIS recording's generation.
-        let dictationGeneration = activeDictationGeneration
-        recorder.start(recordingID: recordingID, trace: trace, retainNativeAudio: AppIdentity.current.isLocal && Settings.savePersonalVoice && !recordingIsCommand, onCaptureLive: { [weak self] in
+        return true
+    }
+
+    private func enqueueRecorderStart(
+        recordingID: UUID,
+        generation: Int,
+        dictationGeneration: Int?,
+        trace: DictationTrace?,
+        retainNativeAudio: Bool
+    ) {
+        recorder.start(recordingID: recordingID, trace: trace, retainNativeAudio: retainNativeAudio, onCaptureLive: { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.isRecording, generation == self.recordingGeneration,
                       self.recorder.isCaptureActive(recordingID: recordingID) else { return }
@@ -795,6 +813,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // audio buffer — not by engine start, which can precede flowing
             // audio by over a second on Bluetooth mics.
         }
+    }
+
+    private func activateRecordingUI(generation: Int) {
         state = .recording
         overlay.show()
         cancelKey.activate()
@@ -929,20 +950,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             reportCommandTargetFailure()
             return
         }
+        guard checkMicrophoneAuthorization(trace: nil) else { return }
+
+        // Enqueue audio capture on controlQueue FIRST so CoreAudio hardware
+        // spin-up overlaps with synchronous AX selection/target IPC on MainActor.
+        recordingGeneration += 1
+        let generation = recordingGeneration
+        let recordingID = UUID()
+        enqueueRecorderStart(
+            recordingID: recordingID,
+            generation: generation,
+            dictationGeneration: nil,
+            trace: nil,
+            retainNativeAudio: false
+        )
+
         TextInjector.prepareSelectionAccess()
         guard case .success(let target) = TextInjector.captureCommandTarget() else {
+            // Invalidate this generation so any callbacks from the enqueued
+            // start become no-ops, then stop capture serially on controlQueue.
+            recordingGeneration += 1
+            recorder.stop { _ in }
             reportCommandTargetFailure()
             return
         }
+
+        activeDictationTrace = nil
         recordingCommandTarget = target
+        recordingIsCommand = true
+        isRecording = true
+        cancelActiveDictationSession()
         let model = Settings.ollamaCommandModel
         Task { await textModelPolicy.prewarm(model: model) }
-        recordingIsCommand = true
-        hotkeyPressed()
-        if !isRecording {
-            recordingIsCommand = false
-            recordingCommandTarget = nil
-        }
+        activateRecordingUI(generation: generation)
     }
 
     private func reportCommandTargetFailure() {
