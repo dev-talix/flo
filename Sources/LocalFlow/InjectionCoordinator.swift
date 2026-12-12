@@ -11,7 +11,7 @@ final class InjectionCoordinator {
     }
 
     enum Outcome {
-        case inject(String, target: TextInjector.CommandTarget? = nil)
+        case inject(String, target: TextInjector.CommandTarget? = nil, dictation: TextInjector.DictationTarget? = nil)
         case skip
     }
 
@@ -24,7 +24,7 @@ final class InjectionCoordinator {
 
     private let stallTimeout: TimeInterval
     private let scheduleStall: (TimeInterval, DispatchWorkItem) -> Void
-    private let onInject: (String, TextInjector.CommandTarget?, @escaping () -> Void) -> Void
+    private let onInject: (String, TextInjector.CommandTarget?, TextInjector.DictationTarget?, @escaping () -> Void) -> Void
     private let onCancel: (Int, OperationKind) -> Void
     private let onProcessingCountChange: (Int) -> Void
 
@@ -41,7 +41,7 @@ final class InjectionCoordinator {
         scheduleStall: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         },
-        onInject: @escaping (String, TextInjector.CommandTarget?, @escaping () -> Void) -> Void,
+        onInject: @escaping (String, TextInjector.CommandTarget?, TextInjector.DictationTarget?, @escaping () -> Void) -> Void,
         onCancel: @escaping (Int, OperationKind) -> Void,
         onProcessingCountChange: @escaping (Int) -> Void
     ) {
@@ -105,13 +105,13 @@ final class InjectionCoordinator {
             nextSequenceToDrain += 1
 
             switch outcome {
-            case .inject(let text, let target):
+            case .inject(let text, let target, let dictation):
                 operation.trace?.record(.injectionStarted, fields: [.sequence: Double(nextSequenceToDrain - 1)])
                 let delivery = UUID()
                 activeDelivery = delivery
                 onProcessingCountChange(operations.count)
                 DictationTrace.$current.withValue(operation.trace) {
-                    onInject(text, target) { [weak self] in
+                    onInject(text, target, dictation) { [weak self] in
                         guard let self, self.activeDelivery == delivery else { return }
                         self.activeDelivery = nil
                         self.drain()

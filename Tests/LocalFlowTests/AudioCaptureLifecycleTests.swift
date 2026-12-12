@@ -720,7 +720,7 @@ final class AudioCaptureLifecycleTests: XCTestCase {
                 return try await transcriber.transcribe(request)
             },
             cleanup: { cleanupCalls += 1; return .init(text: $0.text, succeeded: true) },
-            inject: { text, _, ready, complete in injected.append(text); ready(); complete() },
+            inject: { text, _, _, ready, complete in injected.append(text); ready(); complete() },
             recordTranscript: { history.append($0) },
             onOutcome: { outcome, _ in outcomes.append(outcome) },
             onPartialTranscript: { _, text in partials.append(text); stalePartial?.fulfill() },

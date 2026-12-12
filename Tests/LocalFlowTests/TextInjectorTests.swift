@@ -792,6 +792,75 @@ final class TextInjectorTests: XCTestCase {
         ))
     }
 
+    @MainActor
+    func testClipboardFallbackPreservesDataAcrossSnapshotLimit() async throws {
+        for size in [NSPasteboard.maxSnapshotBytes, NSPasteboard.maxSnapshotBytes + 1] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let type = NSPasteboard.PasteboardType("app.talix.flo.test.data")
+            let original = Data(repeating: 42, count: size)
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setData(original, forType: type))
+            XCTAssertTrue(board.writeObjects([item]))
+            let count = board.changeCount
+            var posted = false
+            let ready = expectation(description: "Queue released")
+            ready.assertForOverFulfill = true
+            var typed: [String] = []
+            var result: TextInjector.InjectionResult?
+            TextInjector.inject("sample", pasteboard: board, dictation: .init(processID: 101),
+                                frontmostPID: { 101 }, isSecureInputEnabled: { false },
+                                postPaste: { posted = true; return true }, schedule: { _, _ in },
+                                typeText: { text, finish in typed.append(text); finish(true) },
+                                directInsert: { _, _ in false }, onReadyForNext: { ready.fulfill() },
+                                completion: { result = $0 })
+            if size == NSPasteboard.maxSnapshotBytes {
+                XCTAssertEqual(board.string(forType: .string), "sample")
+                XCTAssertTrue(posted)
+                XCTAssertTrue(typed.isEmpty)
+            } else {
+                XCTAssertFalse(posted)
+                XCTAssertEqual(board.changeCount, count)
+                XCTAssertEqual(typed, ["sample"])
+            }
+            TextInjector.restoreNow()
+            await fulfillment(of: [ready], timeout: 1)
+            XCTAssertEqual(result, .dispatched)
+            XCTAssertEqual(board.data(forType: type), original)
+        }
+    }
+
+    @MainActor
+    func testUnsafeTypingFallbackKeepsClipboardAndOffersRecovery() {
+        let board = MemoryClipboard()
+        board.setString("original", forType: .string)
+        board.snapshotUnavailable = true
+        let target = makeCommandTarget()
+        for (text, command) in [("line one\nline two", nil), ("replacement", target)] {
+            var result: TextInjector.InjectionResult?
+            TextInjector.inject(text, pasteboard: board, target: command,
+                                dictation: command == nil ? .init(processID: 101) : nil,
+                                frontmostPID: { 101 }, validateTarget: { _ in true },
+                                isSecureInputEnabled: { false }, postPaste: { XCTFail("Unexpected paste"); return false },
+                                typeText: { _, _ in XCTFail("Unexpected typing") }, completion: { result = $0 })
+            XCTAssertEqual(result, .clipboardUnavailable)
+            XCTAssertEqual(board.string(forType: .string), "original")
+        }
+    }
+
+    @MainActor
+    func testClipboardChangeDuringSnapshotStopsBothPasteAndTyping() {
+        let board = MemoryClipboard()
+        board.onSnapshot = { [weak board] in board?.setString("new copy", forType: .string) }
+        var result: TextInjector.InjectionResult?
+        TextInjector.inject("sample", pasteboard: board, dictation: .init(processID: 101),
+                            frontmostPID: { 101 }, isSecureInputEnabled: { false },
+                            postPaste: { XCTFail("Unexpected paste"); return false },
+                            typeText: { _, _ in XCTFail("Unexpected typing") }, completion: { result = $0 })
+        XCTAssertEqual(result, .clipboardUnavailable)
+        XCTAssertEqual(board.string(forType: .string), "new copy")
+    }
+
     // MARK: - Bounded clipboard snapshotting
 
     @MainActor
@@ -851,16 +920,14 @@ final class TextInjectorTests: XCTestCase {
         huge.setData(Data(repeating: 0xFF, count: 101), forType: .tiff)
         XCTAssertNil(NSPasteboard.boundedSnapshotItems(from: [huge], maxBytes: 100))
 
-        // Representations returning nil data are skipped cleanly without tripping the cap.
+        // A partial snapshot would silently drop a clipboard format on restore.
         let sparse = NSPasteboardItem()
         sparse.setData(Data(repeating: 0x41, count: 10), forType: .string)
         sparse.setData(Data(repeating: 0x42, count: 500), forType: .tiff)
         let partial = NSPasteboard.boundedSnapshotItems(from: [sparse], maxBytes: 100) { item, type in
             type == .tiff ? nil : item.data(forType: type)
         }
-        XCTAssertEqual(partial?.count, 1)
-        XCTAssertEqual(partial?.first?.data(forType: .string), Data(repeating: 0x41, count: 10))
-        XCTAssertNil(partial?.first?.data(forType: .tiff))
+        XCTAssertNil(partial)
     }
 
     private func makeCommandTarget() -> TextInjector.CommandTarget {
@@ -919,10 +986,11 @@ final class MemoryClipboard: InjectionClipboard {
     private(set) var pasteboardItems: [NSPasteboardItem]? = []
     private(set) var receipt: PasteReceipt?
     var onSnapshot: (() -> Void)?
+    var snapshotUnavailable = false
 
-    func snapshotItems() -> [NSPasteboardItem] {
+    func snapshotItems() -> [NSPasteboardItem]? {
         onSnapshot?()
-        return pasteboardItems ?? []
+        return snapshotUnavailable ? nil : pasteboardItems ?? []
     }
 
     func replaceItems(_ items: [NSPasteboardItem]) {

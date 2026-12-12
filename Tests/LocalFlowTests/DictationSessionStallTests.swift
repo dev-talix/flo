@@ -308,7 +308,7 @@ final class DictationSessionStallTests: XCTestCase {
         let delivery = DictationDelivery(
             transcribe: { try await transcriber.transcribe($0) },
             cleanup: { .init(text: $0.text, succeeded: true) },
-            inject: { text, _, ready, complete in pasted.append(text); complete(); ready() },
+            inject: { text, _, _, ready, complete in pasted.append(text); complete(); ready() },
             recordTranscript: { history.append($0) },
             onOutcome: { outcome, _ in outcomes.append(outcome) },
             onCancelled: { _ in XCTFail("A deadline must retain the failed recording") },
@@ -379,7 +379,7 @@ final class DictationSessionStallTests: XCTestCase {
                 return try await transcriber.transcribe(request)
             },
             cleanup: { .init(text: $0.text, succeeded: true) },
-            inject: { text, _, ready, complete in delivered.append(text); ready(); complete() },
+            inject: { text, _, _, ready, complete in delivered.append(text); ready(); complete() },
             recordTranscript: { history.append($0) },
             onOutcome: { outcome, _ in outcomes.append(outcome) },
             onCancelled: { _ in }, onCommandCancelled: { _ in },

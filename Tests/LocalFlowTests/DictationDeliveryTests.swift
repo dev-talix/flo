@@ -3,6 +3,27 @@ import XCTest
 
 @MainActor
 final class DictationDeliveryTests: XCTestCase {
+    func testPrivateDictationDeliversWithoutHistoryOrRetryAndDoesNotAffectNextHold() async {
+        let effects = Effects()
+        let delivery = makeDelivery(effects: effects) { request in
+            if request.generation == 1 { throw DecodeError.failed }
+            return "result \(request.generation)"
+        }
+        var confidential = configuration()
+        confidential.target = .init(processID: 51, isPrivate: true)
+        for config in [confidential, confidential, configuration()] {
+            let generation = delivery.begin(config)
+            delivery.release(generation: generation, samples: speech())
+        }
+        await waitUntil { effects.outcomes.count == 3 }
+        XCTAssertEqual(effects.injected, ["result 0", "result 2"])
+        XCTAssertEqual(effects.history, ["result 2"])
+        XCTAssertEqual(delivery.retryCount, 0)
+        XCTAssertEqual(effects.releases.map(\.isPrivate), [true, true, false])
+        effects.completions.forEach { $0() }
+        XCTAssertFalse(delivery.isBusy)
+    }
+
     func testQuitRemainsBlockedThroughDeliveryCompletionAndDuplicateCallbacks() async {
         let effects = Effects()
         let delivery = makeDelivery(effects: effects) { _ in "Delivered words." }
@@ -225,7 +246,7 @@ final class DictationDeliveryTests: XCTestCase {
         DictationDelivery(
             transcribe: transcribe,
             cleanup: { .init(text: $0.text, succeeded: true) },
-            inject: { text, _, ready, completion in
+            inject: { text, _, _, ready, completion in
                 effects.injected.append(text)
                 effects.completions.append(completion)
                 ready()

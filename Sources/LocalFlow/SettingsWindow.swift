@@ -4,7 +4,7 @@ import SwiftUI
 /// One finished dictation, kept in memory for this session only.
 struct RecentDictation: Identifiable {
     let id = UUID()
-    let text: String
+    var text: String
     let styleProfile: AppStyleProfile
     let at: Date
 
@@ -86,6 +86,7 @@ final class SettingsModel: ObservableObject {
     @Published var literalFormatting = false { didSet { forward(oldValue != literalFormatting, .literalFormatting(literalFormatting)) } }
     @Published var ollamaModel = "s1-mini" { didSet { forward(oldValue != ollamaModel, .ollamaModel(ollamaModel)) } }
     @Published var soundCues = true { didSet { forward(oldValue != soundCues, .soundCues(soundCues)) } }
+    @Published private(set) var historyRetentionDays = 0
     @Published var saveHistory = true { didSet { forward(oldValue != saveHistory, .saveHistory(saveHistory)) } }
     @Published var saveDiagnosticRecordings = false { didSet { forward(oldValue != saveDiagnosticRecordings, .saveDiagnosticRecordings(saveDiagnosticRecordings)) } }
     @Published var savePersonalVoice = false { didSet { forward(oldValue != savePersonalVoice, .savePersonalVoice(savePersonalVoice)) } }
@@ -192,13 +193,26 @@ final class SettingsModel: ObservableObject {
         let wrong = wrong.trimmingCharacters(in: .whitespacesAndNewlines)
         let right = right.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !wrong.isEmpty, !right.isEmpty else { return }
-        // Re-teaching a word replaces the old fix instead of stacking a
-        // duplicate rule.
-        var updated = corrections.filter {
-            $0.wrong.caseInsensitiveCompare(wrong) != .orderedSame
+        learnCorrections([(wrong, right)])
+    }
+
+    func learnCorrections(_ pairs: [(wrong: String, right: String)]) {
+        guard !pairs.isEmpty else { return }
+        var updated = corrections
+        for pair in pairs {
+            updated.removeAll { $0.wrong.caseInsensitiveCompare(pair.wrong) == .orderedSame }
+            updated.append(CorrectionPair(wrong: pair.wrong, right: pair.right))
         }
-        updated.append(CorrectionPair(wrong: wrong, right: right))
         corrections = updated
+    }
+
+    func editRecent(_ original: RecentDictation, text: String, learn: Bool) {
+        guard let index = recentDictations.firstIndex(where: { $0.id == original.id }),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        recentDictations[index].text = text
+        if learn {
+            learnCorrections(DictationDiff.proposedCorrections(original: original.text, edited: text))
+        }
     }
 
     func removeCorrection(_ id: UUID) {
@@ -354,6 +368,22 @@ final class SettingsModel: ObservableObject {
         return outcome
     }
 
+    func setHistoryRetention(_ days: Int) {
+        apply(.historyRetentionDays(days))
+        pruneHistory()
+    }
+
+    func pruneHistory() {
+        guard historyRetentionDays > 0 else { return }
+        historyWriter.prune(keepingDays: historyRetentionDays) { [weak self] result in
+            guard let self else { return }
+            if case .failure(let error) = result {
+                self.lastIssue = UserFacingIssue(summary: "Couldn't expire history", details: error.localizedDescription)
+            }
+            if self.historyPaneVisible { self.searchHistory(query: self.lastHistorySearchQuery) }
+        }
+    }
+
     func deleteHistory() {
         guard !deletingHistory else { return }
         deletingHistory = true
@@ -408,6 +438,7 @@ final class SettingsModel: ObservableObject {
         ollamaCommandModel = v.ollamaCommandModel
         commandReasoning = v.commandReasoning
         saveHistory = v.saveHistory
+        historyRetentionDays = v.historyRetentionDays
         saveDiagnosticRecordings = v.saveDiagnosticRecordings
         savePersonalVoice = v.savePersonalVoice
         if corrections.map({ SettingsApplication.Correction(wrong: $0.wrong, right: $0.right) }) != v.corrections {
@@ -534,6 +565,86 @@ final class SettingsPanelController {
 }
 
 // MARK: - Views
+
+struct RecentDictationEditor: View {
+    @ObservedObject var model: SettingsModel
+    let original: RecentDictation
+    @State private var text: String
+    @State private var proposals: [CorrectionPair] = []
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: SettingsModel, original: RecentDictation) {
+        self.model = model
+        self.original = original
+        _text = State(initialValue: original.text)
+    }
+
+    var body: some View {
+        let available = model.recentDictations.contains { $0.id == original.id }
+        VStack(alignment: .leading, spacing: 12) {
+            Text(proposals.isEmpty ? "Edit recent dictation" : "Teach Flo these corrections?")
+                .font(.headline)
+            if proposals.isEmpty {
+                TextEditor(text: $text)
+                    .font(.body)
+                    .frame(height: 116)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(focused ? Color.accentColor : Color.secondary))
+                    .accessibilityLabel("Corrected dictation")
+                    .focused($focused)
+                    .onAppear { focused = true }
+                Text("Edits update Recent Dictations only. You can review word fixes before Flo learns them.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(proposals) { pair in
+                            Text("“\(pair.wrong)” → “\(pair.right)”")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: min(CGFloat(proposals.count) * 30 + 16, 160))
+                Text("Learned corrections apply to future dictations and add the new terms to your vocabulary.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if !available {
+                Text("This item left Recent Dictations. You can still select and copy your edit.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                if proposals.isEmpty {
+                    Button("Save") {
+                        proposals = DictationDiff.proposedCorrections(original: original.text, edited: text)
+                            .map { CorrectionPair(wrong: $0.wrong, right: $0.right) }
+                        if proposals.isEmpty { save(learn: false) }
+                    }
+                    .disabled(!available || text == original.text || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Back") { proposals = [] }
+                    Button("Save Only") { save(learn: false) }.disabled(!available)
+                    Button("Save and Learn") { save(learn: true) }.disabled(!available)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func save(learn: Bool) {
+        model.editRecent(original, text: text, learn: learn)
+        dismiss()
+    }
+}
 
 struct NewSnippetForm: View {
     @Binding var trigger: String
@@ -743,6 +854,8 @@ struct SettingsView: View {
     @State private var newCorrectionWrong = ""
     @State private var newCorrectionRight = ""
     @State private var confirmingHistoryDeletion = false
+    @State private var pendingRetentionDays: Int?
+    @State private var editingDictation: RecentDictation?
     @State private var confirmingDiagnosticDeletion = false
     @State private var deletingDiagnostics = false
     @State private var diagnosticFileError: String?
@@ -869,7 +982,8 @@ struct SettingsView: View {
             } header: {
                 Text("Keyboard shortcut")
             } footer: {
-                captionFooter("Double-tap the shortcut to keep recording without holding it. Tap again to finish, or press Escape to cancel.")
+                captionFooter("Hold Shift before pressing \(model.hotkey.label) for a private dictation. Flo skips history, recent items, saved recordings and retries.")
+                captionFooter("Double-tap the shortcut to keep recording hands-free. Tap again to finish, or press Escape to cancel.")
             }
 
             Section {
@@ -1292,6 +1406,7 @@ struct SettingsView: View {
                             }
                             Spacer(minLength: 0)
                             HStack(spacing: 6) {
+                                Button("Edit…") { editingDictation = dictation }
                                 Button {
                                     Task { await model.repolish(dictation) }
                                 } label: {
@@ -1315,7 +1430,7 @@ struct SettingsView: View {
             } header: {
                 Text("Recent dictations")
             } footer: {
-                captionFooter("The last five this session. Polish cleans up a dictation locally and copies the result to the clipboard.")
+                captionFooter("Edit any of the last five dictations to teach Flo a correction. Polish cleans up the text and copies it.")
             }
 
             Section {
@@ -1395,7 +1510,31 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("Save every dictation to a daily log", isOn: $model.saveHistory)
+                Toggle("Save dictations to a daily log", isOn: $model.saveHistory)
+                Picker("Keep daily logs", selection: Binding(
+                    get: { model.historyRetentionDays },
+                    set: { days in
+                        if days == 0 { model.setHistoryRetention(0) }
+                        else if days != model.historyRetentionDays { pendingRetentionDays = days }
+                    }
+                )) {
+                    Text("Forever").tag(0)
+                    ForEach(DictationHistory.expiryDayOptions, id: \.self) { days in
+                        Text("\(days) days").tag(days)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .confirmationDialog(
+                    "Delete older daily logs?",
+                    isPresented: Binding(get: { pendingRetentionDays != nil }, set: { if !$0 { pendingRetentionDays = nil } }),
+                    titleVisibility: .visible,
+                    presenting: pendingRetentionDays
+                ) { days in
+                    Button("Keep \(days) days", role: .destructive) { model.setHistoryRetention(days) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { days in
+                    Text("Flo will keep the last \(days) days, including today, and permanently delete older daily logs now and each day. This can't be undone.")
+                }
                 HStack {
                     Button("Open history folder") {
                         _ = try? PrivateStorage.openPrivateFolder(DictationHistory.folder)
@@ -1409,7 +1548,7 @@ struct SettingsView: View {
             } header: {
                 Text("History")
             } footer: {
-                captionFooter("One Markdown file per day in Application Support, on this Mac only (not iCloud-synced). Nothing is deleted automatically.")
+                captionFooter("Flo keeps daily Markdown files on this Mac. Private dictations never appear here. Expiry applies only to daily logs.")
             }
             .confirmationDialog(
                 "Delete all saved dictations?",
@@ -1475,6 +1614,9 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $editingDictation) { dictation in
+            RecentDictationEditor(model: model, original: dictation)
+        }
         .onAppear {
             model.setHistoryPaneVisible(true, query: historySearchQuery)
             if DictationDiagnosticStore.shared.hasWriteFailure {

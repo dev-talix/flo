@@ -14,9 +14,12 @@ struct DictationHistoryEntry: Identifiable, Equatable, Sendable {
 /// Application Support rather than ~/Documents on purpose: Documents is
 /// iCloud-synced on most Macs (the Whisper model cache had to be moved out
 /// of it for the same reason), and dictation transcripts must not leave the
-/// machine. Nothing is pruned automatically. Plain text is tiny and the
-/// history is the user's record.
+/// machine. Nothing is pruned unless the user opts into daily expiry. Plain
+/// text is tiny and the history is the user's record.
 enum DictationHistory {
+    /// Day counts offered for automatic expiry. Any other value means off.
+    static let expiryDayOptions = [7, 30, 90]
+
     static let folder: URL = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent(AppIdentity.current.historyDirectory, isDirectory: true)
@@ -226,6 +229,72 @@ final class DictationHistoryWriter {
             }
             DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    /// Removes daily logs older than `days` calendar days, counting today as
+    /// day one, and completes on the main queue after earlier records. Only
+    /// regular `YYYY-MM-DD.md` files with a real date are removed; a value
+    /// outside `DictationHistory.expiryDayOptions` disables expiry.
+    func prune(
+        keepingDays days: Int,
+        now: Date = Date(),
+        completion: @escaping @MainActor (Result<Void, Error>) -> Void = { _ in }
+    ) {
+        guard DictationHistory.expiryDayOptions.contains(days) else {
+            DispatchQueue.main.async { completion(.success(())) }
+            return
+        }
+        queue.async {
+            let result = Result { try self.removeLogs(olderThanDays: days, now: now) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func removeLogs(olderThanDays days: Int, now: Date) throws {
+        let fm = FileManager.default
+        let calendar = Calendar.current
+        guard let oldestKept = calendar.date(byAdding: .day, value: -(days - 1), to: calendar.startOfDay(for: now))
+        else { return }
+        let oldestKeptDay = DictationHistory.dayFormatter.string(from: oldestKept)
+
+        // lstat, so a symlinked folder is refused rather than followed.
+        let folderType: FileAttributeType?
+        do {
+            folderType = try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return
+        }
+        guard folderType == .typeDirectory else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: folder.path])
+        }
+
+        let expired = try PrivateStorage.nonSymlinkContents(of: folder, keys: [.isRegularFileKey]) { url, values in
+            guard values.isRegularFile == true,
+                  let day = DictationHistory.day(fromFileName: url.lastPathComponent),
+                  DictationHistory.dayFormatter.date(from: day).map(DictationHistory.dayFormatter.string(from:)) == day
+            else { return false }
+            return day < oldestKeptDay
+        }
+
+        var firstError: Error?
+        for file in expired {
+            do {
+                // Re-check right before removal in case the entry was swapped.
+                guard try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular
+                else { continue }
+                let header = Data("# Dictations \(file.deletingPathExtension().lastPathComponent)\n".utf8)
+                let handle = try FileHandle(forReadingFrom: file)
+                defer { try? handle.close() }
+                guard try handle.read(upToCount: header.count) == header else { continue }
+                try fm.removeItem(at: file)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                continue
+            } catch {
+                DiagLog.log("could not expire dictation history file %@: %@", file.lastPathComponent, error.localizedDescription)
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     private func readMatchingEntries(query: String, limit: Int) -> [DictationHistoryEntry] {

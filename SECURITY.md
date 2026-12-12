@@ -62,7 +62,13 @@ Nowhere. There is no account, no server, and no telemetry.
 - **Transcripts** are appended to a daily Markdown file under
   `~/Library/Application Support/LocalFlow/History/` (owner-only permissions,
   and deliberately not in `~/Documents`, which iCloud syncs). You can turn
-  this off, and delete everything, in Settings.
+  this off, delete the daily logs, or opt into expiry after 7, 30 or 90
+  calendar days in Settings > History. Expiry is off by default.
+- **Private dictation** starts when you hold Shift before the dictation key.
+  Flo skips the transcript history, recent items, manual retry audio, diagnostic
+  recordings and personal voice clips. Timing events still apply. The destination
+  app and other apps that read the clipboard during paste can still see text.
+  Explicitly copying a private result leaves it on the clipboard.
 - **Cleanup and command mode** run on Apple's on-device foundation model.
   Nothing is sent to Apple's servers.
 - **Ollama**, if you enable it, is a server you run on your own machine.

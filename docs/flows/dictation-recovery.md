@@ -30,7 +30,18 @@ through formatting and cleanup once. A second empty result emits `emptyTranscrip
 a thrown error emits `failed`. An unchanged decode can return empty again.
 
 `DictationDelivery` correlates pipeline generations with mixed-mode injection
-sequences. Success records transcript history and recent text before dispatch.
+sequences. Each normal hold targets the app active at key press. A manual retry
+targets the app active when the user requests it. If the app changes before
+dispatch, Flo offers to copy the result. When the clipboard is too large to
+save, Flo can type a single line directly into the original app. Voice edits,
+control characters and clipboard changes during the read require manual copy.
+The check is per process. Switching fields in one app still moves the insertion
+point for dictation. Command mode keeps its stricter selection checks.
+
+A Shift-modified hold skips saved transcripts, recent items, diagnostic
+recordings, personal voice clips and the manual retry queue. The automatic
+inference retry still runs. The following retention rules apply to ordinary
+dictation. Success records recent text and any enabled history before dispatch.
 Empty and failed results skip injection and retain the latest three originals
 in memory. `retryFailedDictations` drains them oldest first through the same
 pipeline with current settings. Failed manual attempts are retained again;

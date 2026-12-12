@@ -23,7 +23,7 @@ final class PersonalVoicePipelineTests: XCTestCase {
             requests += 1
             if requests == 1 { throw CocoaError(.fileReadUnknown) }
             return "retried words"
-        }, cleanup: { .init(text: $0.text, succeeded: true) }, inject: { _, _, ready, completion in completion(); ready() },
+        }, cleanup: { .init(text: $0.text, succeeded: true) }, inject: { _, _, _, ready, completion in completion(); ready() },
         recordTranscript: { _ in }, onOutcome: { outcome, _ in
             switch outcome {
             case .failed: failed.fulfill()

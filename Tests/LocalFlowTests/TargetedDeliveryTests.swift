@@ -4,6 +4,37 @@ import XCTest
 
 @MainActor
 final class TargetedDeliveryTests: XCTestCase {
+    func testQueuedDictationDoesNotFollowFocusIntoAnotherApp() async {
+        let harness = DeliveryHarness(test: self)
+        harness.enqueueCommands(["first"])
+        var config = harness.configuration
+        config.target = .init(processID: 101)
+        harness.delivery.release(generation: harness.delivery.begin(config), samples: harness.speech)
+        await waitUntil { harness.history.count == 2 }
+        harness.frontmostPID = 202
+        harness.directInsert = { _, _ in XCTFail("Must not insert into another app"); return true }
+        XCTAssertEqual(harness.board.string(forType: .string), "first")
+        await waitUntil { harness.results.contains(.appChanged) }
+        XCTAssertEqual(harness.sent, ["first"])
+        XCTAssertEqual(harness.history.last, "dictation 0")
+        TextInjector.restoreNow()
+        XCTAssertFalse(harness.delivery.isBusy)
+    }
+
+    func testFocusChangeDuringClipboardReadLeavesClipboardAlone() async {
+        let harness = DeliveryHarness(test: self)
+        var config = harness.configuration
+        config.target = .init(processID: 101, isPrivate: true)
+        harness.board.onSnapshot = { [weak harness] in harness?.frontmostPID = 202 }
+        harness.delivery.release(generation: harness.delivery.begin(config), samples: harness.speech)
+        await waitUntil { !harness.results.isEmpty }
+        XCTAssertEqual(harness.results, [.appChanged])
+        XCTAssertTrue(harness.sent.isEmpty)
+        XCTAssertTrue(harness.history.isEmpty)
+        XCTAssertEqual(harness.board.string(forType: .string), "user clipboard")
+        XCTAssertFalse(harness.delivery.isBusy)
+    }
+
     func testDelayedReaderProtectsFirstDictationPast400msAndPreservesFIFO() async throws {
         let harness = DeliveryHarness(test: self)
         let first = harness.delivery.begin(harness.configuration)
@@ -482,6 +513,7 @@ private final class DeliveryHarness {
     var time: TimeInterval = 100
     var failNextPaste = false
     var secureInput = false
+    var frontmostPID: pid_t? = 101
     var directInsert: (@MainActor (String, TextInjector.CommandTarget?) -> Bool)?
     var finishTyping: ((Bool) -> Void)?
     let speech = [Float](repeating: 0.2, count: 16_000)
@@ -492,9 +524,9 @@ private final class DeliveryHarness {
     lazy var delivery = DictationDelivery(
         transcribe: { "dictation \($0.generation)" },
         cleanup: { .init(text: $0.text, succeeded: true) },
-        inject: { [unowned self] text, target, ready, complete in
-            TextInjector.inject(text, pasteboard: board, target: target,
-                                validateTarget: focus.validate,
+        inject: { [unowned self] text, target, dictation, ready, complete in
+            TextInjector.inject(text, pasteboard: board, target: target, dictation: dictation,
+                                frontmostPID: { self.frontmostPID }, validateTarget: focus.validate,
                                 isSecureInputEnabled: { self.secureInput }, postPaste: {
                 if self.failNextPaste { self.failNextPaste = false; return false }
                 self.sent.append(text)

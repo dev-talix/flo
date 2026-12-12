@@ -170,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Safety nets: a paste can fail (secure input quirks, slow app) and a
     // transcription can error — neither should ever lose the user's words.
-    private var recentTranscripts: [RecentDictation] = []
+    private var recentTranscripts: [RecentDictation] { settingsModel?.recentDictations ?? [] }
     private var recordingCommandTarget: TextInjector.CommandTarget?
     private var commandTasks: [Int: Task<Void, Never>] = [:]
     /// Speech requests still owned by a pending command, including gate waiters.
@@ -228,9 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return TranscriptCleanupResult(text: request.text, succeeded: false)
             }
         },
-        inject: { [weak self] text, target, ready, completion in
+        inject: { [weak self] text, target, dictation, ready, completion in
             guard let self else { completion(); ready(); return }
-            self.injectCompletedText(text, target: target, ready: ready, completion: completion)
+            self.injectCompletedText(text, target: target, dictation: dictation, ready: ready, completion: completion)
         },
         recordStyledTranscript: { [weak self] text, profile in
             self?.rememberTranscript(text, styleProfile: profile)
@@ -271,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var hotkeyActive = false
     private var isHandsFreeLocked = false
+    private var recordingIsPrivate = false
     private var modelLoaded = false
     private var lastLatencyMs: Int?
 
@@ -352,6 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Attempt timing recovery first. Retained-audio expiry starts even if recovery fails.
         DiagLog.startSession { DictationDiagnosticStore.shared.startMaintenance() }
         buildSettings()
+        settingsModel.pruneHistory()
         buildAudioFileTranscription()
         buildStatusItem()
         if NSClassFromString("XCTestCase") == nil {
@@ -525,6 +527,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// arrive: without this, the mic keeps recording after wake and the next
     /// press is swallowed by stale hold state.
     private func observeSystemTransitions() {
+        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.settingsModel?.pruneHistory() }
+        }
         let center = NSWorkspace.shared.notificationCenter
         let events: [(Notification.Name, String)] = [
             (NSWorkspace.willSleepNotification, "sleep"),
@@ -839,7 +844,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trace.record(.hotkeyPressed, at: hotkey.callbackUptimeNs, fields: [
             .keepMicWarm: Settings.keepMicWarm ? 1 : 0
         ], model: Settings.whisperModel)
-        let resolvedStyle = resolveCurrentAppStyle()
+        let app = TextInjector.frontmostDictationApp
+        let target = TextInjector.DictationTarget(processID: app?.processIdentifier, isPrivate: hotkey.callbackShiftHeld)
+        let resolvedStyle = resolveCurrentAppStyle(bundleID: app?.bundleIdentifier)
         if resolvedStyle.cleanupEnabled {
             let model = Settings.ollamaModel
             let profile = resolvedStyle.styleProfile
@@ -855,7 +862,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingGeneration += 1
         let generation = recordingGeneration
         let recordingID = UUID()
-        beginDictationSession(recordingID: recordingID, resolvedStyle: resolvedStyle)
+        recordingIsPrivate = target.isPrivate
+        beginDictationSession(recordingID: recordingID, resolvedStyle: resolvedStyle, target: target)
         // Enqueue hardware startup before doing menu/HUD work on the main
         // thread. A warm microphone can now begin delivering immediately
         // while the visual state is updated in parallel. The "speak now"
@@ -866,7 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             generation: generation,
             dictationGeneration: activeDictationGeneration,
             trace: trace,
-            retainNativeAudio: AppIdentity.current.isLocal && Settings.savePersonalVoice
+            retainNativeAudio: !target.isPrivate && AppIdentity.current.isLocal && Settings.savePersonalVoice
         )
         activateRecordingUI(generation: generation)
     }
@@ -1004,9 +1012,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.cleanupEnabled || Settings.appDictationRules.contains { $0.cleanupMode == .polished }
     }
 
-    private func resolveCurrentAppStyle() -> ResolvedDictationStyle {
+    private func resolveCurrentAppStyle(bundleID: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier) -> ResolvedDictationStyle {
         AppDictationRule.resolve(
-            forBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            forBundleID: bundleID,
             defaultCleanup: Settings.cleanupEnabled,
             defaultLiteralFormatting: Settings.literalFormatting,
             rules: Settings.appDictationRules
@@ -1049,7 +1057,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ))
     }
 
-    private func beginDictationSession(recordingID: UUID, resolvedStyle: ResolvedDictationStyle? = nil) {
+    private func beginDictationSession(recordingID: UUID, resolvedStyle: ResolvedDictationStyle,
+                                       target: TextInjector.DictationTarget) {
         cancelActiveDictationSession()
         var context = captureDictationContext(resolvedStyle: resolvedStyle)
         if Settings.screenContextBiasing,
@@ -1061,9 +1070,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let generation = dictationDelivery.begin(.init(
             context: context,
+            target: target,
             trace: activeDictationTrace,
-            diagnostics: diagnosticRecording(context: context, trace: activeDictationTrace),
-            personalVoice: personalVoiceRecording(context: context, trace: activeDictationTrace)
+            diagnostics: target.isPrivate ? nil : diagnosticRecording(context: context, trace: activeDictationTrace),
+            personalVoice: target.isPrivate ? nil : personalVoiceRecording(context: context, trace: activeDictationTrace)
         ))
         activeDictationGeneration = generation
         hudDictationGeneration = (dictation: generation, hud: recordingGeneration)
@@ -1362,12 +1372,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rememberTranscript(_ text: String, styleProfile: AppStyleProfile = .general) {
-        recentTranscripts.insert(RecentDictation(text: text, styleProfile: styleProfile), at: 0)
-        if recentTranscripts.count > 5 { recentTranscripts.removeLast() }
+        let latest = RecentDictation(text: text, styleProfile: styleProfile)
         // Record to the serial history queue before publishing recentDictations
         // so Settings > History search sees the new entry immediately.
         DictationHistory.record(text)
-        settingsModel?.recentDictations = recentTranscripts
+        settingsModel?.recentDictations = [latest] + recentTranscripts.prefix(4)
     }
 
     private func handleDictationOutcome(_ outcome: DictationSessionOutcome, release: DictationDelivery.Release) {
@@ -1385,13 +1394,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if case .failed(_, let failure) = outcome {
                 message = failure
             } else {
-                DiagLog.log("transcription produced no text (%.1fs of audio); kept for retry", release.duration)
+                DiagLog.log("transcription produced no text (%.1fs of audio)", release.duration)
                 message = "Speech recognition returned no text."
             }
             playCue("Basso")
             state = .failed(UserFacingIssue(
                 summary: "Couldn't transcribe audio",
-                details: "\(message) The audio was kept in memory. Use Retry Dictation in the menu before quitting."
+                details: release.isPrivate
+                    ? "\(message) Flo didn't keep this private recording. Please dictate again."
+                    : "\(message) The audio was kept in memory. Use Retry Dictation in the menu before quitting."
             ))
             scheduleFailureRecovery()
         case .insufficientVoice:
@@ -1452,23 +1463,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleFailureRecovery()
     }
 
-    private func injectCompletedText(_ text: String, target: TextInjector.CommandTarget?, ready: @escaping () -> Void, completion: @escaping () -> Void) {
+    private func injectCompletedText(_ text: String, target: TextInjector.CommandTarget?,
+                                     dictation: TextInjector.DictationTarget?, ready: @escaping () -> Void, completion: @escaping () -> Void) {
         let trace = DictationTrace.current
         // The cue acknowledges dispatch. Clipboard restoration happens later
         // and cannot establish whether the target app inserted the text.
-        TextInjector.inject(text, target: target, onReadyForNext: ready, onDispatch: { [weak self] in
+        TextInjector.inject(text, target: target, dictation: dictation, onReadyForNext: ready, onDispatch: { [weak self] in
             if let ms = trace?.millisecondsSinceRelease {
                 self?.lastLatencyMs = Int(ms)
+            }
+            if dictation?.processID == ProcessInfo.processInfo.processIdentifier {
+                self?.onboardingController?.noteDictationDelivered(text)
             }
             self?.playCue("Bottle")
         }) { [weak self] result in
             completion()
             guard let self else { return }
             if let issue = result.userFacingIssue {
-                DiagLog.log("text delivery warning: %@; transcript kept in Recent Dictations", issue.summary)
+                DiagLog.log("text delivery warning: %@", issue.summary)
                 self.playCue("Basso")
-                self.state = .failed(issue)
-                self.scheduleFailureRecovery()
+                let isPrivate = dictation?.isPrivate == true
+                if isPrivate || result == .appChanged || result == .clipboardUnavailable {
+                    let message = isPrivate
+                        ? "Check the destination first. Flo won't keep this private dictation. Copying replaces your clipboard."
+                        : "The text is in Recent Dictations. Copying replaces your clipboard."
+                    let previousApp = NSWorkspace.shared.frontmostApplication
+                    let response = PrivateStorage.presentAlert(
+                        title: issue.summary, message: message,
+                        buttons: [isPrivate ? "Discard" : "Keep Clipboard", "Copy Dictation"]
+                    )
+                    if response == .alertSecondButtonReturn { SettingsModel.writeToGeneralPasteboard(text) }
+                    if NSApp.isActive, let previousApp, !previousApp.isTerminated,
+                       previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                        previousApp.activate()
+                    }
+                } else {
+                    self.state = .failed(issue)
+                    self.scheduleFailureRecovery()
+                }
             } else {
                 self.lastError = nil
             }
@@ -1688,7 +1720,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case .recording:
             pose = .talking
-            if isHandsFreeLocked {
+            if recordingIsPrivate && !recordingIsCommand {
+                symbol = "lock.fill"
+                statusText = isHandsFreeLocked ? "Private recording (hands-free)…" : "Private recording…"
+                statusMenuItem?.toolTip = "This dictation won't appear in History or Recent Dictations."
+            } else if isHandsFreeLocked {
                 statusText = "Recording (hands-free)…"
                 statusMenuItem?.toolTip = "Tap \(hotkey.key.label) to finish, or press Escape to cancel"
             } else {
@@ -1771,6 +1807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func retryFailedDictation() {
         guard !retryingDictations, modelPreparationStartedAt == nil else { return }
+        let target = TextInjector.DictationTarget(processID: TextInjector.frontmostDictationApp?.processIdentifier)
         retryingDictations = true
         Task {
             defer { retryingDictations = false }
@@ -1808,7 +1845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dictationDelivery.retryFailedDictations {
                 let context = captureDictationContext()
                 let trace = Settings.saveDiagnosticRecordings ? DictationTrace() : nil
-                return .init(context: context, trace: trace,
+                return .init(context: context, target: target, trace: trace,
                              diagnostics: diagnosticRecording(context: context, trace: trace))
             }
         }
@@ -1846,8 +1883,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !proposals.isEmpty else {
             presentFixAlert(
                 title: "No word fixes found",
-                message: "The clipboard differs from the last dictation, but not by simple word swaps. "
-                    + "reworded text isn't learned. Add the fix by hand in Settings if you want it."
+                message: "The clipboard differs from the last dictation, but Flo found no clear word or phrase fixes. "
+                    + "You can add a correction in Settings > Text."
             )
             return
         }
@@ -1862,12 +1899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         guard response == .alertFirstButtonReturn else { return }
 
-        var stored = Settings.corrections
-        for proposal in proposals {
-            stored.removeAll { $0.wrong.caseInsensitiveCompare(proposal.wrong) == .orderedSame }
-            stored.append(proposal)
-        }
-        settingsModel?.corrections = stored.map { CorrectionPair(wrong: $0.wrong, right: $0.right) }
+        settingsModel?.learnCorrections(proposals)
         DiagLog.log("learned %d correction(s) from an edited dictation", proposals.count)
     }
 
