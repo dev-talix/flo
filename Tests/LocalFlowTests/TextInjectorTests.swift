@@ -851,16 +851,14 @@ final class TextInjectorTests: XCTestCase {
         huge.setData(Data(repeating: 0xFF, count: 101), forType: .tiff)
         XCTAssertNil(NSPasteboard.boundedSnapshotItems(from: [huge], maxBytes: 100))
 
-        // Representations returning nil data are skipped cleanly without tripping the cap.
+        // A partial snapshot would silently drop a clipboard format on restore.
         let sparse = NSPasteboardItem()
         sparse.setData(Data(repeating: 0x41, count: 10), forType: .string)
         sparse.setData(Data(repeating: 0x42, count: 500), forType: .tiff)
         let partial = NSPasteboard.boundedSnapshotItems(from: [sparse], maxBytes: 100) { item, type in
             type == .tiff ? nil : item.data(forType: type)
         }
-        XCTAssertEqual(partial?.count, 1)
-        XCTAssertEqual(partial?.first?.data(forType: .string), Data(repeating: 0x41, count: 10))
-        XCTAssertNil(partial?.first?.data(forType: .tiff))
+        XCTAssertNil(partial)
     }
 
     private func makeCommandTarget() -> TextInjector.CommandTarget {

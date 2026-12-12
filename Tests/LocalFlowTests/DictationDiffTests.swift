@@ -19,8 +19,60 @@ final class DictationDiffTests: XCTestCase {
         let proposals = DictationDiff.proposedCorrections(
             original: "deploy kubernets from get hub actions",
             edited: "deploy kubernetes from github actions")
-        XCTAssertEqual(proposals.map(\.wrong), ["kubernets", "get"])
+        XCTAssertEqual(proposals.map(\.wrong), ["kubernets", "get hub"])
         XCTAssertEqual(proposals.map(\.right), ["kubernetes", "github"])
+    }
+
+    func testLearnsTheWholeMisheardPhraseNotItsFirstWord() {
+        let original = "open get hub actions"
+        let proposals = DictationDiff.proposedCorrections(original: original, edited: "open GitHub actions")
+        XCTAssertEqual(proposals.map(\.wrong), ["get hub"])
+        XCTAssertEqual(proposals.map(\.right), ["GitHub"])
+
+        XCTAssertEqual(TranscriptCorrections.apply(original, corrections: proposals), "open GitHub actions")
+        XCTAssertEqual(TranscriptCorrections.apply("Get hub is down.", corrections: proposals), "GitHub is down.")
+        XCTAssertEqual(TranscriptCorrections.apply("I get it. The hub is busy.", corrections: proposals),
+                       "I get it. The hub is busy.")
+    }
+
+    func testLearnsAPhraseMergedIntoOneCasedWord() {
+        let original = "restart Local flow now"
+        let proposals = DictationDiff.proposedCorrections(original: original, edited: "restart LocalFlow now")
+        XCTAssertEqual(proposals.map(\.wrong), ["Local flow"])
+        XCTAssertEqual(proposals.map(\.right), ["LocalFlow"])
+
+        XCTAssertEqual(TranscriptCorrections.apply(original, corrections: proposals), "restart LocalFlow now")
+        XCTAssertEqual(TranscriptCorrections.apply("local flow crashed", corrections: proposals), "LocalFlow crashed")
+        XCTAssertEqual(TranscriptCorrections.apply("Local news. The flow of traffic.", corrections: proposals),
+                       "Local news. The flow of traffic.")
+    }
+
+    func testSentencePunctuationDoesNotHideAPhraseFix() {
+        let fixes = DictationDiff.proposedCorrections(original: "open get hub actions.", edited: "open GitHub actions")
+        XCTAssertEqual(fixes.map(\.wrong), ["get hub"])
+        XCTAssertEqual(fixes.map(\.right), ["GitHub"])
+    }
+
+    func testLearnsAWordSplitIntoAPhrase() {
+        let proposals = DictationDiff.proposedCorrections(
+            original: "thanks alot for this", edited: "thanks a lot for this")
+        XCTAssertEqual(proposals.map(\.wrong), ["alot"])
+        XCTAssertEqual(proposals.map(\.right), ["a lot"])
+    }
+
+    func testRewordedRunsAreNotLearnedAsPhrases() {
+        // Different letters: an edit, not a merge of the same sounds.
+        XCTAssertTrue(DictationDiff.proposedCorrections(
+            original: "send the big report today", edited: "send it today").isEmpty)
+        // Unequal multi-word runs have no unambiguous pairing.
+        XCTAssertTrue(DictationDiff.proposedCorrections(
+            original: "meet tomorrow morning please", edited: "meet next week sometime please").isEmpty)
+        // Too long to be one misheard word, even with alike letters.
+        XCTAssertTrue(DictationDiff.proposedCorrections(
+            original: "deploy kube er net ease", edited: "deploy kubernetes").isEmpty)
+        // Common words only: grammar, not vocabulary.
+        XCTAssertTrue(DictationDiff.proposedCorrections(
+            original: "log in to it", edited: "log into it").isEmpty)
     }
 
     func testIgnoresCommonWords() {
