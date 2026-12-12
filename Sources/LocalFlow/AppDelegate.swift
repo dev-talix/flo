@@ -1472,6 +1472,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let ms = trace?.millisecondsSinceRelease {
                 self?.lastLatencyMs = Int(ms)
             }
+            if dictation?.processID == ProcessInfo.processInfo.processIdentifier {
+                self?.onboardingController?.noteDictationDelivered(text)
+            }
             self?.playCue("Bottle")
         }) { [weak self] result in
             completion()

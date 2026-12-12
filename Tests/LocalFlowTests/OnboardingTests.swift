@@ -1,5 +1,7 @@
 import AVFoundation
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import LocalFlow
 
@@ -432,6 +434,116 @@ final class OnboardingTests: XCTestCase {
         controller.model.complete()
         XCTAssertFalse(controller.model.isPolling)
         XCTAssertEqual(completedCount, 1)
+    }
+
+    func testTrialConfirmsOnlyWhenDeliveredDictationIsInTheField() {
+        let model = makeReadyModel()
+        XCTAssertTrue(model.isAllReady)
+
+        model.trialText = "typed by hand"
+        XCTAssertFalse(model.trialInsertionConfirmed)
+
+        // Delivery to another app does not confirm the field.
+        model.noteDictationDelivered("Hello from Flo. ")
+        XCTAssertFalse(model.trialInsertionConfirmed)
+
+        // Text arriving after the delivery note confirms.
+        model.trialText += " Hello from Flo. "
+        XCTAssertTrue(model.trialInsertionConfirmed)
+
+        // Removing the dictated text removes the success state.
+        model.trialText = "typed by hand"
+        XCTAssertFalse(model.trialInsertionConfirmed)
+
+        // Text arriving before the delivery note also confirms.
+        model.trialText = "Second try"
+        model.noteDictationDelivered("Second try")
+        XCTAssertTrue(model.trialInsertionConfirmed)
+    }
+
+    func testTrialIgnoresDeliveriesBeforeSetupIsReadyAndBlankText() {
+        let model = OnboardingModel(
+            modelStatus: .loading,
+            checkMicrophone: { .authorized },
+            requestMicrophone: { $0(true) },
+            checkAccessibility: { true },
+            openMicrophoneSettings: {},
+            openAccessibilitySettings: {}
+        )
+        XCTAssertFalse(model.isAllReady)
+
+        model.noteDictationDelivered("Early words")
+        model.updateModelStatus(.ready)
+        model.trialText = "Early words"
+        XCTAssertFalse(model.trialInsertionConfirmed)
+
+        model.noteDictationDelivered("  \n")
+        XCTAssertFalse(model.trialInsertionConfirmed)
+    }
+
+    func testWindowControllerClearsTrialStateWhenGuideCloses() {
+        let controller = OnboardingWindowController(
+            selectedModelID: TranscriptionModel.defaultID,
+            modelStatus: .ready,
+            checkMicrophone: { .authorized },
+            requestMicrophone: { $0(true) },
+            checkAccessibility: { true },
+            openMicrophoneSettings: {},
+            openAccessibilitySettings: {},
+            onSelectModel: { _ in },
+            onComplete: {}
+        )
+
+        controller.noteDictationDelivered("Testing one two")
+        controller.model.trialText = "Testing one two"
+        XCTAssertFalse(controller.model.trialInsertionConfirmed)
+        controller.model.noteDictationDelivered("Testing one two")
+        XCTAssertTrue(controller.model.trialInsertionConfirmed)
+
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(controller.model.trialText, "")
+        XCTAssertFalse(controller.model.trialInsertionConfirmed)
+        // Earlier deliveries are forgotten, so retyping the same words is not success.
+        controller.model.trialText = "Testing one two"
+        XCTAssertFalse(controller.model.trialInsertionConfirmed)
+
+        controller.model.noteDictationDelivered("Again")
+        controller.model.trialText = "Again"
+        XCTAssertTrue(controller.model.trialInsertionConfirmed)
+        controller.close()
+        XCTAssertEqual(controller.model.trialText, "")
+        XCTAssertFalse(controller.model.trialInsertionConfirmed)
+    }
+
+    func testTrialFieldGrowsSetupViewInsteadOfClipping() {
+        let model = OnboardingModel(
+            modelStatus: .loading,
+            checkMicrophone: { .authorized },
+            requestMicrophone: { $0(true) },
+            checkAccessibility: { true },
+            openMicrophoneSettings: {},
+            openAccessibilitySettings: {}
+        )
+        let host = NSHostingView(rootView: OnboardingView(model: model))
+        let loadingSize = host.fittingSize
+
+        model.updateModelStatus(.ready)
+        host.layoutSubtreeIfNeeded()
+        let readySize = host.fittingSize
+
+        XCTAssertEqual(readySize.width, 480)
+        XCTAssertGreaterThan(readySize.height, loadingSize.height)
+    }
+
+    private func makeReadyModel() -> OnboardingModel {
+        OnboardingModel(
+            modelStatus: .ready,
+            checkMicrophone: { .authorized },
+            requestMicrophone: { $0(true) },
+            checkAccessibility: { true },
+            openMicrophoneSettings: {},
+            openAccessibilitySettings: {}
+        )
     }
 
     // MARK: - Settings.onboardingCompleted persistence

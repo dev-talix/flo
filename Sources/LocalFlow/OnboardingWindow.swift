@@ -92,6 +92,13 @@ final class OnboardingModel: ObservableObject {
     @Published private(set) var modelStatus: ModelReadiness
     @Published var hotkeyLabel: String
     @Published private(set) var isRequestingMicrophone = false
+    @Published var trialText = ""
+    @Published private var deliveredTrial: String?
+
+    var trialInsertionConfirmed: Bool {
+        guard let deliveredTrial else { return false }
+        return trialText.contains(deliveredTrial)
+    }
 
     private let checkMicrophone: @MainActor () -> MicrophonePermissionState
     private let requestMicrophone: @MainActor (@escaping @Sendable (Bool) -> Void) -> Void
@@ -238,6 +245,17 @@ final class OnboardingModel: ObservableObject {
         onComplete()
     }
 
+    func noteDictationDelivered(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isAllReady, !trimmed.isEmpty else { return }
+        deliveredTrial = trimmed
+    }
+
+    func resetTrial() {
+        deliveredTrial = nil
+        trialText = ""
+    }
+
     // MARK: - System providers
 
     static func currentMicrophoneStatus() -> MicrophonePermissionState {
@@ -340,6 +358,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func close() {
         model.stopPolling()
+        model.resetTrial()
         window?.close()
     }
 
@@ -355,8 +374,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         model.hotkeyLabel = label
     }
 
+    func noteDictationDelivered(_ text: String) {
+        guard window?.isKeyWindow == true else { return }
+        model.noteDictationDelivered(text)
+    }
+
     func windowWillClose(_ notification: Notification) {
         model.stopPolling()
+        model.resetTrial()
     }
 }
 
@@ -364,6 +389,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
 struct OnboardingView: View {
     @ObservedObject var model: OnboardingModel
+    @FocusState private var trialFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -535,16 +561,64 @@ struct OnboardingView: View {
 
                 modelReadinessRow
 
-                HStack(spacing: 6) {
-                    Image(systemName: "keyboard")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("Hold **\(model.hotkeyLabel)**, speak, release")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if model.isAllReady {
+                    trialSection
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "keyboard")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Hold **\(model.hotkeyLabel)**, speak, release")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
                 }
-                .padding(.top, 2)
             }
+        }
+    }
+
+    private var trialSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+                .padding(.vertical, 2)
+            Text("Try dictation")
+                .font(.caption.weight(.semibold))
+            Text("Click the field, hold **\(model.hotkeyLabel)**, speak, then release.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Your dictation appears here", text: $model.trialText, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(2...4)
+                .focused($trialFieldFocused)
+                .accessibilityLabel("Dictation test field")
+            trialStatusRow
+        }
+        .padding(.top, 2)
+        .onAppear {
+            // Defer so the field exists in the window before taking focus.
+            DispatchQueue.main.async { trialFieldFocused = true }
+        }
+    }
+
+    @ViewBuilder
+    private var trialStatusRow: some View {
+        if model.trialInsertionConfirmed {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Text("Your first dictation worked.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            Text("You can skip this step.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
