@@ -12,7 +12,7 @@ final class InjectionCoordinatorTests: XCTestCase {
 
         let coordinator = InjectionCoordinator(
             stallTimeout: 0,
-            onInject: { text, _, ready in
+            onInject: { text, _, _, ready in
                 defer { ready() }
                 pasted.append(text)
                 laterPasted.fulfill()
@@ -68,7 +68,7 @@ final class InjectionCoordinatorTests: XCTestCase {
         let coordinator = InjectionCoordinator(
             stallTimeout: 0.4,
             scheduleStall: { scheduled.append(($0, $1)) },
-            onInject: { text, _, ready in
+            onInject: { text, _, _, ready in
                 defer { ready() }
                 events.append("paste:\(text)")
                 drained.fulfill()
@@ -124,7 +124,7 @@ final class InjectionCoordinatorTests: XCTestCase {
         let coordinator = InjectionCoordinator(
             stallTimeout: 90,
             scheduleStall: { _, work in timers.append(work) },
-            onInject: { _, _, ready in XCTFail("Timed out command must not paste"); ready() },
+            onInject: { _, _, _, ready in XCTFail("Timed out command must not paste"); ready() },
             onCancel: { sequence, _ in cancelled.append(sequence) },
             onProcessingCountChange: { counts.append($0) }
         )
@@ -146,7 +146,7 @@ final class InjectionCoordinatorTests: XCTestCase {
         var ready: [() -> Void] = []
         let coordinator = InjectionCoordinator(
             stallTimeout: 90,
-            onInject: { text, _, callback in delivered.append(text); ready.append(callback) },
+            onInject: { text, _, _, callback in delivered.append(text); ready.append(callback) },
             onCancel: { _, _ in XCTFail("Unexpected cancellation") },
             onProcessingCountChange: { _ in }
         )

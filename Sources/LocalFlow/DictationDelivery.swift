@@ -6,6 +6,7 @@ import Foundation
 final class DictationDelivery {
     struct Configuration {
         let context: DictationSessionContext
+        var target: TextInjector.DictationTarget? = nil
         var trace: DictationTrace? = nil
         var diagnostics: DictationDiagnosticStore.Recording? = nil
         var personalVoice: PersonalVoiceStore.Recording? = nil
@@ -17,6 +18,9 @@ final class DictationDelivery {
         let duration: Double
         let cleanupEnabled: Bool
         let styleProfile: AppStyleProfile
+        let target: TextInjector.DictationTarget?
+
+        var isPrivate: Bool { target?.isPrivate == true }
     }
 
     private struct Pending {
@@ -25,7 +29,7 @@ final class DictationDelivery {
         let release: Release
     }
 
-    typealias Inject = (String, TextInjector.CommandTarget?, @escaping () -> Void, @escaping () -> Void) -> Void
+    typealias Inject = (String, TextInjector.CommandTarget?, TextInjector.DictationTarget?, @escaping () -> Void, @escaping () -> Void) -> Void
 
     private let transcribe: DictationSessionPipeline.Transcribe
     private let cleanup: DictationSessionPipeline.Cleanup
@@ -55,9 +59,9 @@ final class DictationDelivery {
     )
     private lazy var injections = InjectionCoordinator(
         stallTimeout: stallTimeout,
-        onInject: { [weak self] text, target, ready in
+        onInject: { [weak self] text, target, dictation, ready in
             guard let self else { ready(); return }
-            self.deliver(text, target: target, ready: ready)
+            self.deliver(text, target: target, dictation: dictation, ready: ready)
         },
         onCancel: { [weak self] sequence, kind in
             guard let self else { return }
@@ -127,7 +131,7 @@ final class DictationDelivery {
         pending[generation] = Pending(sequence: sequence, samples: samples, release: Release(
             releasedAt: releasedAt, hudGeneration: hudGeneration, duration: audio.duration,
             cleanupEnabled: configuration.context.cleanupEnabled,
-            styleProfile: configuration.context.styleProfile
+            styleProfile: configuration.context.styleProfile, target: configuration.target
         ))
         if let sequence { generationsBySequence[sequence] = generation }
         pipeline.recordCapturedAudio(generation: generation, samples: samples, nativeAudio: nativeAudio)
@@ -167,7 +171,7 @@ final class DictationDelivery {
 
     func completeCommand(_ sequence: Int, with outcome: InjectionCoordinator.Outcome) {
         guard pendingCommands.remove(sequence) != nil else { return }
-        if case .inject(let text, _) = outcome { recordTranscript(text, .general) }
+        if case .inject(let text, _, _) = outcome { recordTranscript(text, .general) }
         injections.complete(sequence, with: outcome)
     }
 
@@ -178,11 +182,15 @@ final class DictationDelivery {
         if let sequence = completed.sequence { generationsBySequence.removeValue(forKey: sequence) }
         switch outcome {
         case .finalTranscript(_, let text):
-            recordTranscript(text, completed.release.styleProfile)
-            if let sequence = completed.sequence { injections.complete(sequence, with: .inject(text)) }
+            if !completed.release.isPrivate { recordTranscript(text, completed.release.styleProfile) }
+            if let sequence = completed.sequence {
+                injections.complete(sequence, with: .inject(text, dictation: completed.release.target))
+            }
         case .emptyTranscript, .failed:
-            retrySamples.append(completed.samples)
-            if retrySamples.count > 3 { retrySamples.removeFirst() }
+            if !completed.release.isPrivate {
+                retrySamples.append(completed.samples)
+                if retrySamples.count > 3 { retrySamples.removeFirst() }
+            }
             if let sequence = completed.sequence { injections.complete(sequence, with: .skip) }
         case .insufficientVoice:
             if let sequence = completed.sequence { injections.complete(sequence, with: .skip) }
@@ -190,9 +198,10 @@ final class DictationDelivery {
         onOutcome(outcome, completed.release)
     }
 
-    private func deliver(_ text: String, target: TextInjector.CommandTarget?, ready: @escaping () -> Void) {
+    private func deliver(_ text: String, target: TextInjector.CommandTarget?,
+                         dictation: TextInjector.DictationTarget?, ready: @escaping () -> Void) {
         let id = UUID()
         activeInjections.insert(id)
-        inject(text, target, ready) { [weak self] in self?.activeInjections.remove(id) }
+        inject(text, target, dictation, ready) { [weak self] in self?.activeInjections.remove(id) }
     }
 }

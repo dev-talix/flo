@@ -194,7 +194,7 @@ final class RepolishLastDictationTests: XCTestCase {
         let delivery = DictationDelivery(
             transcribe: { _ in "check the logs" },
             cleanup: { .init(text: $0.text, succeeded: true) },
-            inject: { _, _, ready, completion in ready(); completion() },
+            inject: { _, _, _, ready, completion in ready(); completion() },
             recordStyledTranscript: { text, profile in recorded.append((text, profile)) },
             onOutcome: { _, _ in },
             onCancelled: { _ in },

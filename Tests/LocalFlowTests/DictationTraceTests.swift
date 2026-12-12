@@ -82,7 +82,7 @@ final class DictationTraceTests: XCTestCase {
         var outputs: [String] = []
         let queue = InjectionCoordinator(
             stallTimeout: 1,
-            onInject: { text, _, ready in
+            onInject: { text, _, _, ready in
                 DispatchQueue.main.async { ready() }
                 outputs.append(text)
                 DictationTrace.current?.record(.pasteDispatched)

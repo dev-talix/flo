@@ -6,6 +6,22 @@ import XCTest
 /// events, so a silent change here would break hotkey detection.
 final class HotkeyManagerTests: XCTestCase {
 
+    @MainActor
+    func testShiftIsSampledAtPressAndClearedBetweenHolds() async {
+        let manager = HotkeyManager()
+        var presses: [Bool] = []
+        let delivered = expectation(description: "Both hotkey presses delivered")
+        manager.onPress = { [weak manager] in
+            presses.append(manager?.callbackShiftHeld == true)
+            if presses.count == 2 { delivered.fulfill() }
+        }
+        manager.processTransition(pressed: true, at: 1, shiftHeld: true)
+        manager.processTransition(pressed: false, at: 2)
+        manager.processTransition(pressed: true, at: 3)
+        await fulfillment(of: [delivered], timeout: 1)
+        XCTAssertEqual(presses, [true, false])
+    }
+
     func testKeyCodesAreStable() {
         XCTAssertEqual(HotkeyManager.Key.rightOption.keyCode, 61)
         XCTAssertEqual(HotkeyManager.Key.rightCommand.keyCode, 54)

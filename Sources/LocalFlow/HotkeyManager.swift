@@ -229,6 +229,7 @@ final class HotkeyManager {
     /// Set only while a real event's main-queue handler runs. Synthetic
     /// releases have no hardware timestamp and must not reuse an old one.
     private(set) var callbackUptimeNs: UInt64?
+    private(set) var callbackShiftHeld = false
     /// Called on the main queue when the verified tap later stops delivering
     /// events entirely (sleep/wake, TCC churn) — the owner should restart it.
     var onTapDied: (() -> Void)?
@@ -600,18 +601,20 @@ final class HotkeyManager {
         pressed: Bool,
         at timestamp: TimeInterval,
         receivedAt: UInt64? = nil,
+        shiftHeld: Bool = false,
         afterDispatch: (() -> Void)? = nil
     ) -> HandsFreeGesture.Output {
         guard pressed != isDown else { return .none }
         isDown = pressed
         let output = gesture.transition(pressed: pressed, at: timestamp, enabled: tapHandsFreeEnabled)
-        dispatchOutput(output, receivedAt: receivedAt, afterDispatch: afterDispatch)
+        dispatchOutput(output, receivedAt: receivedAt, shiftHeld: shiftHeld, afterDispatch: afterDispatch)
         return output
     }
 
     private func dispatchOutput(
         _ output: HandsFreeGesture.Output,
         receivedAt: UInt64?,
+        shiftHeld: Bool = false,
         afterDispatch: (() -> Void)? = nil
     ) {
         guard output != .none || afterDispatch != nil else { return }
@@ -620,7 +623,11 @@ final class HotkeyManager {
         let onLockChanged = self.onLockChanged
         DispatchQueue.main.async {
             self.callbackUptimeNs = receivedAt
-            defer { self.callbackUptimeNs = nil }
+            self.callbackShiftHeld = shiftHeld
+            defer {
+                self.callbackUptimeNs = nil
+                self.callbackShiftHeld = false
+            }
             Self.deliver(output, onPress: onPress, onRelease: onRelease, onLockChanged: onLockChanged)
             afterDispatch?()
         }
@@ -674,7 +681,8 @@ final class HotkeyManager {
         let timestamp = Double(receivedAt) / 1_000_000_000
         // NSLog can block. Keep all diagnostics out of the event-tap
         // callback, and run the latency-sensitive owner action first.
-        _ = processTransition(pressed: pressed, at: timestamp, receivedAt: receivedAt) {
+        _ = processTransition(pressed: pressed, at: timestamp, receivedAt: receivedAt,
+                              shiftHeld: event.flags.contains(.maskShift)) {
             DiagLog.log("hotkey flagsChanged keycode=%d flags=0x%llx isDown=%d",
                   keyCode, flags, wasDown ? 1 : 0)
         }

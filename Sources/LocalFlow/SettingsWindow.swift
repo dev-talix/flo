@@ -982,7 +982,8 @@ struct SettingsView: View {
             } header: {
                 Text("Keyboard shortcut")
             } footer: {
-                captionFooter("Double-tap the shortcut to keep recording without holding it. Tap again to finish, or press Escape to cancel.")
+                captionFooter("Hold Shift before pressing \(model.hotkey.label) for a private dictation. Flo skips history, recent items, saved recordings and retries.")
+                captionFooter("Double-tap the shortcut to keep recording hands-free. Tap again to finish, or press Escape to cancel.")
             }
 
             Section {
