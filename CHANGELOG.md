@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.15.0](https://github.com/dev-talix/flo/compare/v1.14.0...v1.15.0) (2026-12-12)
+
+### Features
+
+* Hold Shift before pressing your dictation shortcut for a private dictation. Flo skips recent items, daily logs, saved recordings and manual retry. Look for the lock in the menu bar.
+* Edit any of your last five dictations in Settings > History. Choose **Save Only** to update the recent item or **Save and Learn** to apply the suggested corrections to future dictations.
+* Keep daily logs for 7, 30 or 90 days in Settings > History. Flo keeps them forever by default. Confirming a limit permanently deletes older logs, including existing ones.
+* Try a sentence in the Setup Guide. A checkmark appears when your dictation reaches the test field.
+
+### Fixes
+
+* Correcting "get hub" to "GitHub" now teaches Flo the whole phrase, leaving "get" alone in other sentences.
+* If you switch apps before Flo sends your text, choose **Copy Dictation** to paste it yourself.
+* Flo preserves large clipboards. If the clipboard exceeds 25 MiB, Flo can type a single line directly or offer to copy the result.
+
 ## [1.14.0](https://github.com/dev-talix/flo/compare/v1.13.0...v1.14.0) (2026-12-10)
 
 ### Features
