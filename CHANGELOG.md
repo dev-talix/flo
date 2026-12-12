@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.15.0](https://github.com/dev-talix/flo/compare/v1.14.0...v1.15.0) (2026-12-12)
+
+
+### Features
+
+* add private dictation, safer delivery and editable history ([4bc6029](https://github.com/dev-talix/flo/commit/4bc60295af79a51fba998fc118fbb757bb7e3bd8))
+* edit recent dictations and choose how long to keep daily logs ([a0d290e](https://github.com/dev-talix/flo/commit/a0d290e816a7e73d0055e54e73594b04d750ccc7))
+* hold Shift for private dictation and recover text after switching apps ([7f43cb9](https://github.com/dev-talix/flo/commit/7f43cb98cdfc5e38b6a70e7330d1adae998d5cf1))
+* try dictation in the Setup Guide and confirm the text arrived ([2e95303](https://github.com/dev-talix/flo/commit/2e953033a731d196093f2e535fef3c362b0c97c2))
+
+
+### Fixes
+
+* learn complete phrases when correcting misheard names ([85c384a](https://github.com/dev-talix/flo/commit/85c384abaddfe5998dc7efb93e4219f6f40166b3))
+* protect large clipboards and check the active app before sending text ([d6c2244](https://github.com/dev-talix/flo/commit/d6c22448657f0592f007eb2621ba2ab03b546e73))
+
 ## [1.14.0](https://github.com/dev-talix/flo/compare/v1.13.0...v1.14.0) (2026-12-10)
 
 ### Features
