@@ -33,7 +33,9 @@ On first launch, grant two permissions:
 2. **Accessibility**, for the global hotkey and synthesized paste. The menubar
    warns until it's granted. No relaunch needed.
 
-Model download and Core ML preparation can take a few minutes. The menubar then shows Ready.
+Model download and Core ML preparation can take a few minutes. Once Flo is
+ready, try a sentence in the Setup Guide. A check appears when your dictated
+text reaches the field. You can skip this step or reopen the guide from the menu.
 
 Flo lives in the menubar and starts at login. Its dots form a still wave when
 ready, move while you talk, and fill in while transcribing. Daily updates use
@@ -55,6 +57,17 @@ shasum -a 256 -c SHA256SUMS.txt   # attached to each release
 Hold **Right Option**, speak, release. **Escape** cancels before the text is ready.
 Change the hotkey, speech model, microphone, and HUD theme in Settings.
 
+For a **private dictation**, hold Shift first, then hold your dictation key.
+A lock appears in the menu bar. Flo skips Recent Dictations, daily logs,
+diagnostic recordings, personal voice clips and manual retry for this hold.
+The destination app still receives the text.
+
+If you switch apps before delivery, Flo stops and offers **Copy Dictation**.
+When your clipboard exceeds 25 MiB, Flo can type a single line directly
+without replacing the clipboard. For multiline text, voice edits or a
+clipboard change during the read, Flo offers to copy the result instead.
+Declining leaves your clipboard intact and discards any private result.
+
 - **Live transcript.** A panel above the HUD previews recent speech, starting after
   about a second of captured audio and refreshing as recognition finishes. It keeps
   updating without a pause. This text is raw; Flo pastes the final text after release.
@@ -65,12 +78,19 @@ Change the hotkey, speech model, microphone, and HUD theme in Settings.
   automatic numbered lists.
 - **Vocabulary and corrections.** Add names and jargon in Settings. Whisper is
   biased toward them; Parakeet replaces near misses when the audio matches.
-  Teach fixes like "talex" to "Talix", or edit and copy a pasted dictation,
-  then pick **Fix Last Dictation...** to learn the swaps.
+  In **Settings > History**, click **Edit** beside a recent dictation. Fix
+  a name like "get hub" to "GitHub" and click **Save**. Review proposed
+  corrections and choose **Save and Learn** or **Save Only**. This updates
+  the recent item. Your original daily log and pasted text stay as they were.
+  You can also copy an edit and choose **Fix Last Dictation...** in the menu.
 - **Snippets.** Say a trigger phrase and it's replaced with saved text.
-- **History.** Every dictation goes in a daily Markdown file under
-  `~/Library/Application Support/LocalFlow/History/`. Copy the last 5 from the menu.
-- **Retry.** After a failed transcription, retry from the menu. Audio stays in memory until you quit.
+- **History.** Flo saves daily Markdown files under
+  `~/Library/Application Support/LocalFlow/History/` by default. In Settings >
+  History, turn off logging or keep the last 7, 30 or 90 days. **Forever**
+  is the default. After confirmation, Flo deletes expired logs immediately,
+  on launch and when the day changes. Today counts as one day.
+- **Retry.** Use the menu to retry up to three failed non-private dictations
+  before you quit. Flo keeps this audio in memory.
 
 ### Cleanup (optional)
 
