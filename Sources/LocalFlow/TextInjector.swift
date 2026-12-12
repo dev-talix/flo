@@ -11,8 +11,21 @@ import Carbon.HIToolbox
 ///   so the user's clipboard and restore window are untouched.
 /// - Otherwise, fall back to snapshotting the clipboard (bounded to a safety
 ///   ceiling), promising the text, synthesizing Cmd+V, and restoring the snapshot.
+///   If the snapshot is incomplete, type eligible single lines or offer manual copy.
 @MainActor
 enum TextInjector {
+    struct DictationTarget: Equatable {
+        let processID: pid_t?
+        var isPrivate = false
+    }
+
+    static var frontmostDictationApp: NSRunningApplication? {
+        let app = NSWorkspace.shared.frontmostApplication
+        if app?.processIdentifier == ProcessInfo.processInfo.processIdentifier,
+           NSApp?.keyWindow == nil || NSApp?.modalWindow != nil { return nil }
+        return app
+    }
+
     enum InjectionResult: Equatable {
         /// Events were posted. The target app's insertion is not observable.
         case dispatched
@@ -21,6 +34,8 @@ enum TextInjector {
         /// Some or all keyboard events could not be created.
         case dispatchFailed
         case targetChanged
+        case clipboardUnavailable
+        case appChanged
 
         var userFacingIssue: UserFacingIssue? {
             switch self {
@@ -30,6 +45,16 @@ enum TextInjector {
                 return UserFacingIssue(
                     summary: "Clipboard changed after paste",
                     details: "The paste shortcut was sent, but the clipboard changed before restoration. Check whether the text appeared before copying it from Recent Dictations."
+                )
+            case .appChanged:
+                return UserFacingIssue(
+                    summary: "Dictation app changed",
+                    details: "Flo stopped delivery because the original app is no longer in front."
+                )
+            case .clipboardUnavailable:
+                return UserFacingIssue(
+                    summary: "Flo kept your clipboard intact",
+                    details: "Flo couldn't safely restore the clipboard, so it skipped the paste. Copying the dictation will replace the clipboard."
                 )
             case .targetChanged:
                 return UserFacingIssue(
@@ -83,6 +108,8 @@ enum TextInjector {
         _ text: String,
         pasteboard: any InjectionClipboard = NSPasteboard.general,
         target: CommandTarget? = nil,
+        dictation: DictationTarget? = nil,
+        frontmostPID: @escaping @MainActor () -> pid_t? = { frontmostDictationApp?.processIdentifier },
         validateTarget: @MainActor (CommandTarget) -> Bool = { validateCommandTarget($0) },
         timing: RestoreTiming = .standard,
         isSecureInputEnabled: () -> Bool = { IsSecureEventInputEnabled() },
@@ -101,13 +128,18 @@ enum TextInjector {
             onReadyForNext?()
             return
         }
-        if isSecureInputEnabled() {
-            guard target == nil else {
-                completion?(.targetChanged)
-                onReadyForNext?()
-                return
-            }
-            // Password field or similar: avoid the clipboard entirely.
+        let isCurrentApp: @MainActor () -> Bool = {
+            guard let dictation else { return true }
+            guard let pid = dictation.processID else { return false }
+            return frontmostPID() == pid
+        }
+        guard isCurrentApp() else {
+            trace?.record(.injectionSkipped)
+            completion?(.appChanged)
+            onReadyForNext?()
+            return
+        }
+        func typeWithoutClipboard() {
             let finished: (InjectionResult) -> Void = { result in
                 completion?(result)
                 onReadyForNext?()
@@ -118,8 +150,17 @@ enum TextInjector {
                     finished(posted ? .dispatched : .dispatchFailed)
                 }
             } else {
-                typeString(text, trace: trace, onDispatch: onDispatch, completion: finished)
+                typeString(text, trace: trace, isCurrentApp: isCurrentApp, onDispatch: onDispatch, completion: finished)
             }
+        }
+
+        if isSecureInputEnabled() {
+            guard target == nil else {
+                completion?(.targetChanged)
+                onReadyForNext?()
+                return
+            }
+            typeWithoutClipboard()
             return
         }
 
@@ -139,7 +180,8 @@ enum TextInjector {
                 inserted = tryDirectAccessibilityInsert(
                     text,
                     target: target,
-                    isSecureInputEnabled: isSecureInputEnabled
+                    isSecureInputEnabled: isSecureInputEnabled,
+                    isCurrentApp: isCurrentApp
                 )
             }
             if inserted {
@@ -157,11 +199,31 @@ enum TextInjector {
         // previous dictation as "the user's clipboard" and lose the real one.
         // Reading a previous clipboard provider may block. Validate the command
         // after that read, before changing clipboard or restoration ownership.
-        let newSnapshot = savedItems == nil || pasteboard.changeCount != ourChangeCount
-            ? pasteboard.snapshotItems() : nil
+        let snapshotCount = pasteboard.changeCount
+        let needsSnapshot = savedItems == nil || snapshotCount != ourChangeCount
+        let newSnapshot = needsSnapshot ? pasteboard.snapshotItems() : nil
         if let target, !validateTarget(target) {
             completion?(.targetChanged)
             onReadyForNext?()
+            return
+        }
+        guard isCurrentApp() else {
+            trace?.record(.injectionSkipped)
+            completion?(.appChanged)
+            onReadyForNext?()
+            return
+        }
+        let clipboardChanged = pasteboard.changeCount != snapshotCount
+        if clipboardChanged || (needsSnapshot && newSnapshot == nil) {
+            // Never type a command replacement or a newline that might submit a message.
+            if !clipboardChanged, dictation != nil, target == nil,
+               text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil {
+                typeWithoutClipboard()
+            } else {
+                trace?.record(.injectionSkipped)
+                completion?(.clipboardUnavailable)
+                onReadyForNext?()
+            }
             return
         }
         restoreWork?.cancel()
@@ -206,7 +268,8 @@ enum TextInjector {
         pasteReceipt = receipt
         pasteboard.promise(receipt)
         ourChangeCount = pasteboard.changeCount
-        guard postPaste() else {
+        let stillCurrent = isCurrentApp()
+        guard stillCurrent, postPaste() else {
             trace?.record(.pasteDispatched, status: .failed)
             // No Cmd-V went out — put the user's clipboard back right away.
             pasteReceipt = nil
@@ -214,7 +277,7 @@ enum TextInjector {
                 savedItems = nil
                 pasteboard.replaceItems(saved)
             }
-            completion?(.dispatchFailed)
+            completion?(stillCurrent ? .dispatchFailed : .appChanged)
             onReadyForNext?()
             return
         }
@@ -359,6 +422,7 @@ enum TextInjector {
         _ text: String,
         target: CommandTarget? = nil,
         isSecureInputEnabled: () -> Bool = { IsSecureEventInputEnabled() },
+        isCurrentApp: () -> Bool = { true },
         focusedApplication: @MainActor () -> AXUIElement? = frontmostAccessibilityApplication,
         readAttribute: SelectionAttributeReader = selectionAttribute,
         isAttributeSettable: AttributeSettableReader = attributeIsSettable,
@@ -413,7 +477,7 @@ enum TextInjector {
         }
 
         // Re-check right before writing in case state changed during AX IPC.
-        guard !isAwaitingPasteboardRead, !isSecureInputEnabled() else { return false }
+        guard !isAwaitingPasteboardRead, !isSecureInputEnabled(), isCurrentApp() else { return false }
 
         return writeAttribute(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success
     }
@@ -593,7 +657,8 @@ enum TextInjector {
     /// Types text as synthesized unicode keyboard events, in chunks (long
     /// strings on a single event get truncated by some apps).
     /// `completion` runs on the main queue once every chunk has been posted.
-    private static func typeString(_ text: String, trace: DictationTrace?, onDispatch: (() -> Void)?, completion: ((InjectionResult) -> Void)? = nil) {
+    private static func typeString(_ text: String, trace: DictationTrace?, isCurrentApp: @escaping @MainActor () -> Bool,
+                                   onDispatch: (() -> Void)?, completion: ((InjectionResult) -> Void)? = nil) {
         let chunks = utf16Chunks(text)
         typingQueue.async {
             trace?.record(.typingStarted)
@@ -601,6 +666,11 @@ enum TextInjector {
             var allPosted = true
 
             for (index, chunk) in chunks.enumerated() {
+                guard DispatchQueue.main.sync(execute: { isCurrentApp() }) else {
+                    trace?.record(.typingDispatched, status: .failed)
+                    DispatchQueue.main.async { completion?(.appChanged) }
+                    return
+                }
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                    let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                     down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
@@ -679,20 +749,18 @@ final class PasteReceipt: NSObject, NSPasteboardItemDataProvider {
 @MainActor
 protocol InjectionClipboard: AnyObject {
     var changeCount: Int { get }
-    func snapshotItems() -> [NSPasteboardItem]
+    func snapshotItems() -> [NSPasteboardItem]?
     func replaceItems(_ items: [NSPasteboardItem])
     func promise(_ receipt: PasteReceipt)
 }
 
 extension NSPasteboard: InjectionClipboard {
     /// Safety ceiling for synchronous clipboard snapshotting on MainActor.
-    /// Clipboards larger than this (e.g. gigantic lazy images or design blobs)
-    /// are skipped rather than stalling paste dispatch or exhausting memory.
+    /// Larger clipboards stay in place during dictation.
     static let maxSnapshotBytes = 25 * 1024 * 1024
 
     /// Copies pasteboard item representations up to `maxBytes` total payload.
-    /// Stops reading immediately and returns `nil` if the cumulative byte count
-    /// exceeds `maxBytes`.
+    /// An oversized or incomplete snapshot cannot safely restore the clipboard.
     static func boundedSnapshotItems(
         from items: [NSPasteboardItem],
         maxBytes: Int = maxSnapshotBytes,
@@ -706,18 +774,18 @@ extension NSPasteboard: InjectionClipboard {
         for item in items {
             let copy = NSPasteboardItem()
             for type in item.types {
-                guard let data = readData(item, type) else { continue }
-                guard data.count <= maxBytes - totalBytes else { return nil }
+                guard let data = readData(item, type), data.count <= maxBytes - totalBytes,
+                      copy.setData(data, forType: type) else { return nil }
                 totalBytes += data.count
-                copy.setData(data, forType: type)
             }
             copies.append(copy)
         }
         return copies
     }
 
-    func snapshotItems() -> [NSPasteboardItem] {
-        Self.boundedSnapshotItems(from: pasteboardItems ?? []) ?? []
+    func snapshotItems() -> [NSPasteboardItem]? {
+        guard let pasteboardItems else { return types?.isEmpty == false ? nil : [] }
+        return Self.boundedSnapshotItems(from: pasteboardItems)
     }
 
     func replaceItems(_ items: [NSPasteboardItem]) {
