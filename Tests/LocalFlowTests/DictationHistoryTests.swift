@@ -456,6 +456,168 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(model.historySearchResults, [])
     }
 
+    func testPruneKeepsTodayAndPreviousDaysForEachOption() async throws {
+        let now = date("2026-03-10 00:30:00")
+        for days in DictationHistory.expiryDayOptions {
+            let root = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let folder = root.appendingPathComponent("History")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let names = [-1, 0, 1, days - 1, days, days + 40].map { offset in
+                DictationHistory.fileName(for: Calendar.current.date(byAdding: .day, value: -offset, to: now)!)
+            }
+            for name in names { try writeLog(name, in: folder) }
+
+            try await prune(DictationHistoryWriter(folder: folder), keepingDays: days, now: now)
+
+            XCTAssertEqual(try logNames(in: folder), Set(names.prefix(4)), "\(days) days")
+        }
+    }
+
+    func testPruneCountsCalendarDaysAcrossMonthBoundaries() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("History")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        for name in ["2026-03-03.md", "2026-03-04.md", "2026-03-10.md", "2026-02-28.md"] {
+            try writeLog(name, in: folder)
+        }
+
+        try await prune(DictationHistoryWriter(folder: folder), keepingDays: 7, now: date("2026-03-10 23:59:59"))
+
+        XCTAssertEqual(try logNames(in: folder), ["2026-03-04.md", "2026-03-10.md"])
+    }
+
+    func testPruneTreatsUnsupportedDayCountsAsDisabled() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("History")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try writeLog("2000-01-01.md", in: folder)
+        let writer = DictationHistoryWriter(folder: folder)
+
+        for days in [0, -7, 1, 14, 365, Int.min, Int.max] {
+            try await prune(writer, keepingDays: days, now: date("2026-08-10 12:00:00"))
+        }
+
+        XCTAssertEqual(try logNames(in: folder), ["2000-01-01.md"])
+    }
+
+    func testPruneRemovesOnlyExpiredDailyLogs() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("History")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let outside = root.appendingPathComponent("outside.md")
+        try "My notes".write(to: folder.appendingPathComponent("2001-01-01.md"), atomically: true, encoding: .utf8)
+        try "Not history.".write(to: outside, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("2020-01-02.md"),
+            withDestinationURL: outside
+        )
+        try FileManager.default.createDirectory(
+            at: folder.appendingPathComponent("2020-01-03.md"),
+            withIntermediateDirectories: false
+        )
+        for name in [
+            "2020-01-01.md", "notes.md", "2020-01-04.txt", "2020-1-5.md",
+            "2020-13-01.md", "2020-02-30.md", "0000-00-00.md", ".2020-01-06.md", "2026-08-10.md",
+        ] {
+            try writeLog(name, in: folder)
+        }
+
+        try await prune(DictationHistoryWriter(folder: folder), keepingDays: 30, now: date("2026-08-10 12:00:00"))
+
+        XCTAssertEqual(try logNames(in: folder), [
+            "2001-01-01.md", "2020-01-02.md", "2020-01-03.md", "notes.md", "2020-01-04.txt", "2020-1-5.md",
+            "2020-13-01.md", "2020-02-30.md", "0000-00-00.md", ".2020-01-06.md", "2026-08-10.md",
+        ])
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "Not history.")
+    }
+
+    func testPruneRefusesSymlinkedFolder() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("Elsewhere")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try writeLog("2000-01-01.md", in: target)
+        let folder = root.appendingPathComponent("History")
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: target)
+
+        do {
+            try await prune(DictationHistoryWriter(folder: folder), keepingDays: 7, now: date("2026-08-10 12:00:00"))
+            XCTFail("Expected a symlinked history folder to be refused")
+        } catch {}
+
+        XCTAssertEqual(try logNames(in: target), ["2000-01-01.md"])
+    }
+
+    func testPruneSucceedsWhenFolderIsMissing() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("History")
+
+        try await prune(DictationHistoryWriter(folder: folder), keepingDays: 7, now: date("2026-08-10 12:00:00"))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testPruneRunsAfterPendingRecordsAndCompletesOnMainThread() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("History")
+        let queue = DispatchQueue(label: "DictationHistoryTests.prune-order")
+        let writer = DictationHistoryWriter(folder: folder, queue: queue)
+        queue.suspend()
+        writer.record("Old dictation.", at: date("2026-07-01 09:00:00"))
+        writer.record("Recent dictation.", at: date("2026-08-04 09:00:00"))
+        let pruned = expectation(description: "expired history pruned")
+
+        writer.prune(keepingDays: 7, now: date("2026-08-10 12:00:00")) { result in
+            XCTAssertTrue(Thread.isMainThread)
+            if case .failure(let error) = result { XCTFail("Prune failed: \(error)") }
+            pruned.fulfill()
+        }
+        queue.resume()
+        await fulfillment(of: [pruned], timeout: 3)
+
+        XCTAssertEqual(try logNames(in: folder), ["2026-08-04.md"])
+    }
+
+    func testPruneReportsDiskFailureAndKeepsFiles() async throws {
+        let root = try temporaryDirectory()
+        let folder = root.appendingPathComponent("History")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try writeLog("2000-01-01.md", in: folder)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+
+        do {
+            try await prune(DictationHistoryWriter(folder: folder), keepingDays: 7, now: date("2026-08-10 12:00:00"))
+            XCTFail("Expected a filesystem permission failure")
+        } catch {}
+
+        XCTAssertEqual(try logNames(in: folder), ["2000-01-01.md"])
+    }
+
+    private func prune(_ writer: DictationHistoryWriter, keepingDays days: Int, now: Date) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            writer.prune(keepingDays: days, now: now) { continuation.resume(with: $0) }
+        }
+    }
+
+    private func writeLog(_ name: String, in folder: URL) throws {
+        try "# Dictations \(name.dropLast(3))\n\n## 09:00:00\n\nSaved dictation.\n\n"
+            .write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+
+    private func logNames(in folder: URL) throws -> Set<String> {
+        Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
+    }
+
     @MainActor
     private func waitUntil(
         _ condition: () -> Bool,

@@ -29,6 +29,14 @@ controls are unavailable in Flo Local. Keep dictation and waveform behavior.
 - Release-to-dispatch ends at a successful paste/typing dispatch event. It does
   not imply visible insertion and excludes clipboard restoration. Missing events
   remain missing. Retention and truncated reads are explained in the pane.
+- History lets users edit any of the five recent items for this session.
+  Only approved corrections change future dictations. Edits leave the
+  destination and daily file alone.
+- The default keeps daily logs indefinitely. A confirmed limit of 7, 30
+  or 90 days includes today and applies to existing logs. Expiry runs on
+  the history writer queue after selection, at launch and on a day change.
+  It skips files without the matching Flo date and header. Saved audio and
+  diagnostic archives use separate retention rules.
 
 ## Observed implementation
 

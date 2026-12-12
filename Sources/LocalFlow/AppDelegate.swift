@@ -170,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Safety nets: a paste can fail (secure input quirks, slow app) and a
     // transcription can error — neither should ever lose the user's words.
-    private var recentTranscripts: [RecentDictation] = []
+    private var recentTranscripts: [RecentDictation] { settingsModel?.recentDictations ?? [] }
     private var recordingCommandTarget: TextInjector.CommandTarget?
     private var commandTasks: [Int: Task<Void, Never>] = [:]
     /// Speech requests still owned by a pending command, including gate waiters.
@@ -352,6 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Attempt timing recovery first. Retained-audio expiry starts even if recovery fails.
         DiagLog.startSession { DictationDiagnosticStore.shared.startMaintenance() }
         buildSettings()
+        settingsModel.pruneHistory()
         buildAudioFileTranscription()
         buildStatusItem()
         if NSClassFromString("XCTestCase") == nil {
@@ -525,6 +526,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// arrive: without this, the mic keeps recording after wake and the next
     /// press is swallowed by stale hold state.
     private func observeSystemTransitions() {
+        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.settingsModel?.pruneHistory() }
+        }
         let center = NSWorkspace.shared.notificationCenter
         let events: [(Notification.Name, String)] = [
             (NSWorkspace.willSleepNotification, "sleep"),
@@ -1362,12 +1366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rememberTranscript(_ text: String, styleProfile: AppStyleProfile = .general) {
-        recentTranscripts.insert(RecentDictation(text: text, styleProfile: styleProfile), at: 0)
-        if recentTranscripts.count > 5 { recentTranscripts.removeLast() }
+        let latest = RecentDictation(text: text, styleProfile: styleProfile)
         // Record to the serial history queue before publishing recentDictations
         // so Settings > History search sees the new entry immediately.
         DictationHistory.record(text)
-        settingsModel?.recentDictations = recentTranscripts
+        settingsModel?.recentDictations = [latest] + recentTranscripts.prefix(4)
     }
 
     private func handleDictationOutcome(_ outcome: DictationSessionOutcome, release: DictationDelivery.Release) {
@@ -1846,8 +1849,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !proposals.isEmpty else {
             presentFixAlert(
                 title: "No word fixes found",
-                message: "The clipboard differs from the last dictation, but not by simple word swaps. "
-                    + "reworded text isn't learned. Add the fix by hand in Settings if you want it."
+                message: "The clipboard differs from the last dictation, but Flo found no clear word or phrase fixes. "
+                    + "You can add a correction in Settings > Text."
             )
             return
         }
@@ -1862,12 +1865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         guard response == .alertFirstButtonReturn else { return }
 
-        var stored = Settings.corrections
-        for proposal in proposals {
-            stored.removeAll { $0.wrong.caseInsensitiveCompare(proposal.wrong) == .orderedSame }
-            stored.append(proposal)
-        }
-        settingsModel?.corrections = stored.map { CorrectionPair(wrong: $0.wrong, right: $0.right) }
+        settingsModel?.learnCorrections(proposals)
         DiagLog.log("learned %d correction(s) from an edited dictation", proposals.count)
     }
 

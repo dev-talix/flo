@@ -39,6 +39,44 @@ final class SettingsModelCorrectionTests: XCTestCase {
         XCTAssertFalse(makeApplication(defaults: defaults, system: FakeLiveSystem()).values.literalFormatting)
     }
 
+    func testEditingAnOlderDictationOnlyLearnsApprovedChanges() {
+        let system = FakeLiveSystem()
+        let model = SettingsModel(settingsApplication: makeApplication(defaults: makeDefaults(), system: system),
+                                  copyToPasteboard: { _ in XCTFail("Editing must leave the clipboard alone") })
+        let first = RecentDictation(text: "Open get hub actions.", styleProfile: .code)
+        let latest = RecentDictation(text: "Send the draft to talex.")
+        model.recentDictations = [latest, first]
+        model.editRecent(latest, text: "Send the draft to Talix.", learn: false)
+        XCTAssertTrue(model.corrections.isEmpty)
+        model.editRecent(first, text: "Open GitHub actions.", learn: true)
+        XCTAssertEqual(model.recentDictations.map(\.text), ["Send the draft to Talix.", "Open GitHub actions."])
+        XCTAssertEqual(model.recentDictations.last?.id, first.id)
+        XCTAssertEqual(model.recentDictations.last?.styleProfile, .code)
+        XCTAssertEqual(model.corrections.map(\.wrong), ["get hub"])
+        XCTAssertEqual(system.decoderVocabulary, ["GitHub"])
+    }
+
+    func testHistoryExpiryDefaultsOffAndRunsOnlyAfterSelection() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let writer = DictationHistoryWriter(folder: folder)
+        writer.record("Old entry", at: Date(timeIntervalSince1970: 0))
+        writer.record("Today")
+        let defaults = makeDefaults()
+        let model = SettingsModel(settingsApplication: makeApplication(defaults: defaults, system: FakeLiveSystem()),
+                                  historyWriter: writer)
+        XCTAssertEqual(model.historyRetentionDays, 0)
+        model.pruneHistory()
+        let before = await writer.search(query: "")
+        XCTAssertEqual(before.count, 2)
+        model.setHistoryRetention(30)
+        let after = await writer.search(query: "")
+        XCTAssertEqual(after.map(\.text), ["Today"])
+        XCTAssertEqual(makeApplication(defaults: defaults, system: FakeLiveSystem()).values.historyRetentionDays, 30)
+        model.setHistoryRetention(0)
+        XCTAssertEqual(defaults.integer(forKey: Settings.Key.historyRetentionDays), 0)
+    }
+
     func testReplacingCorrectionAppliesOnlyTheFinalCorrectionsValue() {
         let defaults = makeDefaults()
         defaults.set("LocalFlow", forKey: Settings.Key.customVocabulary)

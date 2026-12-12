@@ -32,6 +32,7 @@ final class SettingsApplication {
         var ollamaCommandModel: String
         var commandReasoning: ReasoningLevel
         var saveHistory: Bool
+        var historyRetentionDays: Int
         var saveDiagnosticRecordings: Bool
         var savePersonalVoice: Bool
     }
@@ -59,6 +60,7 @@ final class SettingsApplication {
         case ollamaCommandModel(String)
         case commandReasoning(ReasoningLevel)
         case saveHistory(Bool)
+        case historyRetentionDays(Int)
         case saveDiagnosticRecordings(Bool)
         case savePersonalVoice(Bool)
     }
@@ -141,6 +143,7 @@ final class SettingsApplication {
         self.effects = effects
         self.loginItem = loginItem
 
+        let days = defaults.integer(forKey: Settings.Key.historyRetentionDays)
         let loaded = Values(
             hotkey: Settings.loadRawValue(from: defaults, key: Settings.Key.hotkey, default: .rightOption),
             handsFreeDoubleTap: Settings.loadBool(from: defaults, key: Settings.Key.handsFreeDoubleTap, default: true),
@@ -165,6 +168,7 @@ final class SettingsApplication {
             ollamaCommandModel: defaults.string(forKey: Settings.Key.ollamaCommandModel) ?? "gemma3:4b",
             commandReasoning: Settings.loadRawValue(from: defaults, key: Settings.Key.commandReasoning, default: .off),
             saveHistory: Settings.loadBool(from: defaults, key: Settings.Key.saveHistory, default: true),
+            historyRetentionDays: DictationHistory.expiryDayOptions.contains(days) ? days : 0,
             saveDiagnosticRecordings: Settings.loadBool(from: defaults, key: Settings.Key.saveDiagnosticRecordings, default: false),
             savePersonalVoice: Settings.loadBool(from: defaults, key: Settings.Key.savePersonalVoice, default: false)
         )
@@ -289,6 +293,10 @@ final class SettingsApplication {
 
         case .saveHistory(let saveHistory):
             update(\.saveHistory, to: saveHistory, key: Settings.Key.saveHistory)
+
+        case .historyRetentionDays(let days):
+            let allowed = DictationHistory.expiryDayOptions.contains(days) ? days : 0
+            update(\.historyRetentionDays, to: allowed, key: Settings.Key.historyRetentionDays)
 
         case .saveDiagnosticRecordings(let enabled):
             update(\.saveDiagnosticRecordings, to: enabled, key: Settings.Key.saveDiagnosticRecordings)

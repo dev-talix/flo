@@ -39,6 +39,7 @@ enum Settings {
         static let screenContextBiasing = "screenContextBiasing"
         static let corrections = "corrections"
         static let saveHistory = "saveHistory"
+        static let historyRetentionDays = "historyRetentionDays"
         static let saveDiagnosticRecordings = "saveDiagnosticRecordings"
         static let savePersonalVoice = "savePersonalVoice"
         static let commandHotkey = "commandHotkey"
