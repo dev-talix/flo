@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.15.1](https://github.com/dev-talix/flo/compare/v1.15.0...v1.15.1) (2026-12-14)
+
+
+### Fixes
+
+* paste dictation into web editors that ignore direct text writes ([367e1d0](https://github.com/dev-talix/flo/commit/367e1d02d87cd18e27785c7697cb446d74eb2c7e))
+* paste dictation into web editors that ignore direct text writes ([6a8b8b0](https://github.com/dev-talix/flo/commit/6a8b8b052d4811db213f1b9d1f296214297f26aa))
+
 ## [1.15.0](https://github.com/dev-talix/flo/compare/v1.14.0...v1.15.0) (2026-12-12)
 
 ### Features
