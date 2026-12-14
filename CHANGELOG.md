@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.15.1](https://github.com/dev-talix/flo/compare/v1.15.0...v1.15.1) (2026-12-14)
+
+### Fixes
+
+* Fixed a bug that left the chat box empty after dictation in T3 Code and other web editors. Flo now uses Command-V in those fields.
+
 ## [1.15.0](https://github.com/dev-talix/flo/compare/v1.14.0...v1.15.0) (2026-12-12)
 
 ### Features
