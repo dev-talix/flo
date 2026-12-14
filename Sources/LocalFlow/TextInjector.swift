@@ -476,6 +476,10 @@ enum TextInjector {
             return false
         }
 
+        // Web editors can report a successful AXSelectedText write without inserting anything.
+        let (domError, _) = readAttribute(element, kAXDOMIdentifierAttribute as CFString)
+        guard domError == .attributeUnsupported || domError == .noValue else { return false }
+
         // Re-check right before writing in case state changed during AX IPC.
         guard !isAwaitingPasteboardRead, !isSecureInputEnabled(), isCurrentApp() else { return false }
 

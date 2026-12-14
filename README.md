@@ -62,6 +62,10 @@ A lock appears in the menu bar. Flo skips Recent Dictations, daily logs,
 diagnostic recordings, personal voice clips and manual retry for this hold.
 The destination app still receives the text.
 
+Flo can insert text directly into native Mac text fields. In web editors
+like T3 Code's chat box, Flo uses Command-V and restores your clipboard
+unless you copied something else during the paste.
+
 If you switch apps before delivery, Flo stops and offers **Copy Dictation**.
 When your clipboard exceeds 25 MiB, Flo can type a single line directly
 without replacing the clipboard. For multiline text, voice edits or a
