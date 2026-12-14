@@ -607,6 +607,30 @@ final class TextInjectorTests: XCTestCase {
     }
 
     @MainActor
+    func testWebEditorUsesPasteEvenWhenSelectedTextReportsWritable() {
+        let harness = PasteHarness(test: self)
+        let app = AXUIElementCreateApplication(200)
+        let editor = AXUIElementCreateApplication(201)
+        harness.inject("web dictation") { text, _ in
+            TextInjector.tryDirectAccessibilityInsert(
+                text, isSecureInputEnabled: { false }, focusedApplication: { app },
+                readAttribute: { _, attribute in
+                    switch attribute as String {
+                    case kAXFocusedUIElementAttribute: return (.success, editor)
+                    case kAXRoleAttribute: return (.success, kAXTextAreaRole as CFString)
+                    case kAXDOMIdentifierAttribute: return (.success, "" as CFString)
+                    default: return (.attributeUnsupported, nil)
+                    }
+                },
+                isAttributeSettable: { _, _ in (.success, true) },
+                writeAttribute: { _, _, _ in XCTFail("A web editor can silently ignore this write"); return .success }
+            )
+        }
+        XCTAssertEqual(harness.board.string(forType: .string), "web dictation")
+        XCTAssertEqual(harness.names, [.pasteDispatched, .pasteboardRead])
+    }
+
+    @MainActor
     func testTryDirectAccessibilityInsertHonorsRoleSubroleSettableAndTargetElement() {
         let app = AXUIElementCreateApplication(200)
         let focused = AXUIElementCreateApplication(201)
@@ -665,6 +689,7 @@ final class TextInjectorTests: XCTestCase {
                 switch attribute as String {
                 case kAXRoleAttribute: return (.success, kAXTextAreaRole as CFString)
                 case kAXSubroleAttribute: return (.noValue, nil)
+                case kAXDOMIdentifierAttribute: return (.attributeUnsupported, nil)
                 default: XCTFail("Unexpected attribute read: \(attribute)"); return (.attributeUnsupported, nil)
                 }
             },
